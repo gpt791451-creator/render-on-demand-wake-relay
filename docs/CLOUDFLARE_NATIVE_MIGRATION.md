@@ -216,3 +216,8 @@ References:
 - https://developers.cloudflare.com/workers/previews/configuration/
 
 Production remains on `main` and its existing deployment until the Preview, OAuth, live cron inventory, connector, rollback, and separately authorized cutover gates pass.
+
+
+### Preview Durable Object readiness probe
+
+The Preview config sets `OAUTH_STATE_PROBE=true` under `[previews.vars]` only. The public `/health` route then performs a read-only lookup against the Preview-local `OAuthState` Durable Object and returns `oauthState=ready` only after the class has been instantiated and its SQLite schema is available. If the object/storage is unavailable, Preview health returns HTTP 503. The top-level Production configuration does not set this flag, so the probe is not enabled by this branch's Production configuration. The live Preview test waits for `version=1.4.1` and `oauthState=ready` before running the remaining assertions.
