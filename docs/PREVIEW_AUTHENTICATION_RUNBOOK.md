@@ -1,81 +1,99 @@
 # Preview authentication and connector acceptance runbook
 
-Updated: 2026-11-26
+Updated: 2026-11-30
 
-## Current verified state
+## Current verified boundary
 
 - Migration branch: `cloudflare-native-migration`
-- Current branch head at runbook creation: `52f8a7f74a6f36acaca5f832a36f54dfbf01de4a`
 - Pull request: #1, open, not merged.
-- Latest Cloudflare Workers Preview deployment: build and deployment succeeded for commit `52f8a7f`.
 - Preview URL: `https://cloudflare-native-migration-render-on-demand-wake-relay.gpt791451.workers.dev`
-- Latest GitHub Actions run #35 (`45739127857`): 18/18 passed (14 isolated tests + 4 live Preview tests).
-- Production remains untouched.
+- The last previously observed Preview deployment succeeded for commit `adb684e`; the OAuth hardening commits now being added require a new Preview build and live smoke run.
+- Production `main`, its secrets, the legacy Render service, and cron-job.org jobs remain untouched.
+- The migration branch is not approved for Production merge or deployment.
 
-## Why an additional Preview secret is required
+## OAuth security changes on this branch
 
-Worker Previews are isolated from Production and do not inherit Production secrets. The Worker OAuth authorization/password check and HMAC token signing both use `RELAY_ACCESS_TOKEN`. Therefore the Preview needs its own independent value before authenticated OAuth can be exercised.
+The Worker now uses separate Preview secrets:
 
-Do not copy, read, print, or reuse the Production `RELAY_ACCESS_TOKEN`. Do not send any secret value through chat, GitHub, issue comments, logs, or source files.
+- `OAUTH_PASSWORD`: the password entered on the Worker authorization page.
+- `JWT_SIGNING_KEY`: independent HMAC signing key for OAuth JWTs.
+- `RELAY_ACCESS_TOKEN` is no longer read by the migration-branch Worker. Do not copy it from Production.
 
-## Set only the migration Preview secret
+A SQLite-backed Durable Object named `OAuthState` stores:
+- consumed authorization-code identifiers (single redemption);
+- refresh-token identifier hashes and token families;
+- refresh rotation state and family revocation state.
 
-Run from a trusted terminal that is authenticated to the correct Cloudflare account, with this repository checked out on branch `cloudflare-native-migration`:
+The Worker uses `ctx.exports` to access the class. Cloudflare automatically provisions isolated Durable Object namespaces/storage for each Preview; each Preview has separate state. The Worker fails closed if the state service is unavailable. Refresh-token reuse revokes the family, and protected calls check that the family remains active.
+
+CORS is an exact allowlist for `https://chatgpt.com` and `https://chat.openai.com`, plus same-origin requests. Unknown origins are rejected; the Worker no longer reflects arbitrary Origin headers.
+
+## FREE ONLY storage and limits
+
+SQLite-backed Durable Objects are available on Workers Free. The current published Free limits include 100,000 Durable Object requests/day, 13,000 GB-s/day, 5 million SQL rows read/day, 100,000 SQL rows written/day, and 5 GB total stored data. If a Free limit is exceeded, operations fail until the quota resets; do not upgrade the account or enable paid billing to recover. Keep the OAuth state volume low and monitor the account's usage before any broader rollout.
+
+References:
+- https://developers.cloudflare.com/durable-objects/platform/pricing/
+- https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/
+- https://developers.cloudflare.com/workers/previews/resources/
+- https://developers.cloudflare.com/workers/previews/configuration/
+
+## Set only the migration Preview secrets
+
+Run from a trusted terminal authenticated to the correct Cloudflare account, with this repository checked out on branch `cloudflare-native-migration`.
+
+Set two independent values, each at least 32 characters. Do not reuse the same value for both:
 
 ```bash
-npx wrangler preview secret put RELAY_ACCESS_TOKEN --name cloudflare-native-migration --worker-name render-on-demand-wake-relay
+npx wrangler preview secret put OAUTH_PASSWORD --name cloudflare-native-migration --worker-name render-on-demand-wake-relay
+npx wrangler preview secret put JWT_SIGNING_KEY --name cloudflare-native-migration --worker-name render-on-demand-wake-relay
 ```
 
-Wrangler prompts for the secret value without requiring it in the command line. Generate a new random value with at least 32 characters and enter it only at the local prompt. Never reuse the Production secret.
+Wrangler prompts for each value. Generate them locally with a trusted random generator/password manager and enter them only at the local prompt. Never send either value through chat, GitHub, issue comments, logs, URLs, or source files.
 
-The command targets the Preview named `cloudflare-native-migration`; it is not `wrangler secret put` and must not be replaced with that Production command.
-
-After setting it, verify only the secret name (not its value):
+Verify names only:
 
 ```bash
 npx wrangler preview secret list --name cloudflare-native-migration --worker-name render-on-demand-wake-relay
 ```
 
-The expected list includes `RELAY_ACCESS_TOKEN`. Do not paste the full output if it contains anything beyond secret names.
+The expected list includes `OAUTH_PASSWORD` and `JWT_SIGNING_KEY`. Do not paste any secret values. Do not run `wrangler secret put` without the Preview subcommand; that would target a different environment.
 
-Cloudflare reference: https://developers.cloudflare.com/workers/previews/configuration/
+No Preview `CRON_JOB_ORG_API_KEY` is needed for the first authenticated ping. `cronApiConfigured=false` is acceptable.
 
 ## Authenticated Preview test sequence
 
-Once the Preview-only secret exists:
+After the new Preview build succeeds and both Preview-only secrets are set:
 
-1. Open the Preview MCP server in a separate temporary ChatGPT custom connector; do not edit the existing Production connector.
-2. Use the Preview MCP endpoint:
-   `https://cloudflare-native-migration-render-on-demand-wake-relay.gpt791451.workers.dev/mcp`
-3. Select OAuth authentication if prompted. The Worker uses dynamic client registration, Authorization Code + PKCE (S256), and refresh tokens.
-4. On the Worker authorization page, enter the Preview-only password locally. Never send it in chat.
-5. Confirm ChatGPT completes the callback and discovers the four tools: `ping`, `cron_list_jobs`, `cron_get_job`, and `cron_get_history`.
-6. Call only `ping` first. Expected result: `status=ok`, service `cloudflare-cron-job-org-mcp`, mode `read-only`. `cronApiConfigured=false` is acceptable for this OAuth gate.
-7. Verify refresh by allowing the access token to expire or using the connector's supported refresh flow; confirm a new access token is issued and authenticated `ping` still works.
+1. Create/use a separate temporary ChatGPT custom connector. Do not edit the existing Production connector.
+2. Use `https://cloudflare-native-migration-render-on-demand-wake-relay.gpt791451.workers.dev/mcp`.
+3. Select OAuth. The Worker uses dynamic client registration and Authorization Code + PKCE (S256).
+4. Enter the Preview-only `OAUTH_PASSWORD` locally on the authorization page.
+5. Confirm ChatGPT completes the callback and discovers exactly four tools: `ping`, `cron_list_jobs`, `cron_get_job`, and `cron_get_history`.
+6. Call only `ping`. Expected: `status=ok`, service `cloudflare-cron-job-org-mcp`, mode `read-only`.
+7. Verify refresh through the connector's supported refresh flow and confirm authenticated `ping` still works.
 
-The first authenticated E2E must not call the cron-job.org upstream API. It does not need a Preview `CRON_JOB_ORG_API_KEY`.
+The CI suite separately tests one-time authorization-code redemption, refresh-token rotation, refresh-token replay revocation, immediate access-token invalidation after family revocation, missing-state fail-closed behavior, and strict CORS. Those isolated tests are not a substitute for the live ChatGPT connector test.
 
-## Cron API key gate (separate)
+## Cron API key gate
 
-Do not copy Production `CRON_JOB_ORG_API_KEY` into Preview. Do not add a Preview key merely to make the first OAuth test pass.
+Do not copy Production `CRON_JOB_ORG_API_KEY` into Preview. Only if a separate Preview credential is available and the owner chooses to test live read-only cron-job.org calls, set that Preview credential independently. Otherwise leave cron API calls untested. This Worker has no job create/update/enable/disable/delete/run tools.
 
-Only if the owner chooses to test live read-only cron-job.org calls, create/use a separate Preview credential and set it only on this Preview. If an isolated Preview credential is unavailable, leave the cron API calls untested and record that limitation. No job mutation tools exist in this Worker.
+## Acceptance gates before Production cutover
 
-## Acceptance gates before production cutover
-
-- [x] Preview Build + Deployment succeeded for current branch head.
-- [x] Isolated Worker/OAuth tests passed.
-- [x] Live Preview health and OAuth metadata returned HTTP 200.
-- [x] Live Preview MCP initialize and tools/list returned HTTP 200.
-- [x] Unauthenticated MCP tools/call returned HTTP 401.
+- [x] Migration branch removes the Render wake path and retains only the four read-only cron tools.
+- [x] Earlier Preview build succeeded for commit `adb684e` (pre-hardening).
+- [ ] New Preview build succeeds with the SQLite Durable Object migration.
+- [ ] New isolated CI suite passes.
+- [ ] Live Preview health, OAuth metadata, MCP initialize, tools/list, unauthenticated 401, and CORS tests pass.
 - [ ] Preview-only authenticated OAuth Authorization Code + PKCE succeeds live.
 - [ ] Preview refresh-token exchange succeeds live.
-- [ ] ChatGPT connects to the separate Preview connector and calls authenticated `ping`.
-- [ ] Confirm live cron-job.org inventory and decide whether any non-keepalive jobs must be migrated or retained.
-- [ ] Review final diff, security, rollback, and production compatibility.
+- [ ] Separate ChatGPT Preview connector calls authenticated `ping`.
+- [ ] Live cron-job.org inventory is reviewed and any non-keepalive workload is identified.
+- [ ] Final security diff, rollback, account plan, and Free quota headroom are reviewed.
 
-Do not merge PR #1, deploy Production, change Production secrets, or retire any existing service until every applicable gate is satisfied and explicitly reviewed.
+Do not merge PR #1, deploy Production, change Production secrets, retire Render, or modify cron-job.org jobs until every applicable gate passes and the Production cutover is separately authorized.
 
-## Important architecture boundary
+## Architecture boundary
 
-This Worker is an edge-hosted MCP endpoint with four specific tools. It is not a general-purpose mobile-device/Termux control plane. This migration proves the Cloudflare-hosted MCP route and its current read-only cron inspection tools; additional device or system tools would require a separately designed and secured bridge.
+This Worker is an edge-hosted MCP endpoint with four specific tools. It is not a general-purpose Termux/mobile-device control plane. A Termux HTTP MCP adapter and Cloudflare Workers VPC integration remain a separate workstream with their own source-parity, tunnel, and Preview gates.
