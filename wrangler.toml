@@ -3,3 +3,7 @@ main = "src/index.js"
 compatibility_date = "2026-11-25"
 workers_dev = true
 previews = {}
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["OAuthState"]
