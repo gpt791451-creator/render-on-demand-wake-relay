@@ -245,3 +245,7 @@ The Worker calls the binding using an absolute URL and forwards only:
 The Worker validates the response ID, JSON-RPC envelope, exact content schema and strict timestamp format, then returns only `{status, service, timestamp}`. It never exposes raw backend output or internal errors. OAuth remains required for tool calls. The adapter uses a separate internal backend protocol `2025-03-26` and translates initialize to the Worker's `2025-06-18`.
 
 The binding snippet and service target are documented in `docs/TERMUX_VPC_BINDING_PREVIEW.md`. Do not add a placeholder service ID to `wrangler.toml`; bind only after a real Preview VPC Service has been created and tested. No Production secrets, binding, merge or deploy.
+
+
+## Existing ChatGPT app connection
+A private `Cloudflare Cron Inspector` app already exists and its `.mcp.json` points to this Preview Worker's `/mcp` endpoint using Streamable HTTP, OAuth DCR and `offline_access`. Reuse that existing app connection; do not create a second custom MCP connection or change its endpoint. Once the VPC binding and internal token are configured, the Worker will expose `server_status` in `tools/list`. ChatGPT keeps a reviewed/frozen tool snapshot, so refresh the existing app's tool list and review the new action before use. OpenAI's current help documentation says custom MCP connection setup is web-only and plan availability varies; test the existing app on the supported web surface first, then verify whether the existing app can also be invoked from mobile.
