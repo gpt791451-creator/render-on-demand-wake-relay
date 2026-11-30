@@ -413,6 +413,25 @@ test("CORS rejects unknown origins instead of reflecting them", async () => {
   assert.equal(response.headers.get("Access-Control-Allow-Origin"), null);
 });
 
+test("OAuth form endpoints reject oversized bodies", async () => {
+  const { worker } = loadWorker();
+  const oversized = "x".repeat(17_000);
+  const authorize = await request(worker, "/oauth/authorize", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: oversized,
+    env: oauthEnv()
+  });
+  assert.equal(authorize.status, 413);
+  const token = await request(worker, "/oauth/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: oversized,
+    env: oauthEnv()
+  });
+  assert.equal(token.status, 413);
+});
+
 test("OAuth authorization fails closed when the legacy shared secret is the only configured value", async () => {
   const { worker } = loadWorker();
   const params = new URLSearchParams({
