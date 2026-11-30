@@ -373,8 +373,8 @@ test("Termux server_status calls the private VPC binding with a separate token a
   assert.equal(seen.method, "POST");
   assert.equal(seen.authorization, "Bearer TEST_ONLY_TERMUX_ADAPTER_TOKEN_0123456789");
   assert.equal(seen.protocol, "2025-06-18");
-  assert.match(seen.accept, /application\\/json/);
-  assert.match(seen.accept, /text\\/event-stream/);
+  assert.match(seen.accept, /application\/json/);
+  assert.match(seen.accept, /text\/event-stream/);
   assert.equal(seen.payload.method, "tools/call");
   assert.equal(seen.payload.params.name, "server_status");
   assert.deepEqual(seen.payload.params.arguments, {});
