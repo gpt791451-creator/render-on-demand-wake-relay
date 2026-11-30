@@ -462,20 +462,13 @@ async function validAccess(request, env, origin, ctx) {
   if (!header.startsWith("Bearer ")) return null;
   const token = await verifyToken(header.slice(7), env);
   if (!token || token.typ !== "access" || token.iss !== origin || token.aud !== origin ||
-      !token.scope?.split(/\\s+/).includes(SCOPE) || typeof token.family_id !== "string") return null;
+      !token.scope?.split(/\s+/).includes(SCOPE) || typeof token.family_id !== "string") return null;
   try {
     const state = oauthStateStub(ctx);
     return await state.isFamilyActive(token.family_id) ? token : null;
   } catch {
     return null;
   }
-}
-async function validAccess(request, env, origin) {
-  const header = request.headers.get("Authorization") || "";
-  if (!header.startsWith("Bearer ")) return null;
-  const token = await verifyToken(header.slice(7), env);
-  if (!token || token.typ !== "access" || token.iss !== origin || token.aud !== origin || !token.scope?.split(/\s+/).includes(SCOPE)) return null;
-  return token;
 }
 
 async function cronApiRequest(env, path) {
