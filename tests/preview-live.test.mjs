@@ -21,7 +21,7 @@ async function waitForPreview() {
           });
           if (response.ok) {
             const health = await response.clone().json();
-            if (health.version === "1.4.1" && health.oauthState === "sqlite-durable-object" && health.tokenRotation === true) return response;
+            if (health.version === "1.4.1" && health.oauthState === "ready" && health.tokenRotation === true) return response;
             lastError = new Error("Preview is reachable but not yet on the expected hardened version.");
           } else {
             lastError = new Error("Preview health returned HTTP " + response.status);
@@ -56,7 +56,7 @@ test("live Preview health is reachable and reports the expected migration versio
   const health = await response.json();
   assert.equal(health.status, "ok");
   assert.equal(health.version, "1.4.1");
-  assert.equal(health.oauthState, "sqlite-durable-object");
+  assert.equal(health.oauthState, "ready");
   assert.equal(health.tokenRotation, true);
   assert.deepEqual(health.features, [
     "cron_list_jobs",
