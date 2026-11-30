@@ -153,6 +153,14 @@ function oauthEnv() {
     CRON_JOB_ORG_API_KEY: "TEST_ONLY_CRON_API_KEY"
   };
 }
+
+function termuxEnv(binding, token = "TEST_ONLY_TERMUX_ADAPTER_TOKEN_0123456789") {
+  return {
+    ...oauthEnv(),
+    TERMUX_STATUS: binding,
+    TERMUX_ADAPTER_TOKEN: token
+  };
+}
 async function issueAuthorizationCode(worker, env, ctx, clientId = "smoke-oauth-client") {
   const redirectUri = "https://chatgpt.com/connector_platform_oauth_redirect";
   const verifier = "smoke-verifier-value-0123456789-ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -243,9 +251,10 @@ test("health endpoint reports OAuth state and migration version", async () => {
   assert.equal(response.status, 200);
   const body = await response.json();
   assert.equal(body.status, "ok");
-  assert.equal(body.version, "1.4.1");
+  assert.equal(body.version, "1.5.0");
   assert.equal(body.oauthState, "configured");
   assert.equal(body.tokenRotation, true);
+  assert.equal(body.termuxBackend, "not_configured");
   assert.deepEqual(body.features, ["cron_list_jobs", "cron_get_job", "cron_get_history", "ping"]);
 });
 
@@ -269,7 +278,7 @@ test("MCP initialize negotiates the expected protocol", async () => {
   assert.equal(response.status, 200);
   const body = await response.json();
   assert.equal(body.result.protocolVersion, "2025-06-18");
-  assert.equal(body.result.serverInfo.version, "1.4.1");
+  assert.equal(body.result.serverInfo.version, "1.5.0");
 });
 
 test("tools/list exposes only the four retained MCP tools", async () => {
@@ -279,6 +288,155 @@ test("tools/list exposes only the four retained MCP tools", async () => {
   const body = await response.json();
   assert.deepEqual(body.result.tools.map(tool => tool.name), ["ping", "cron_list_jobs", "cron_get_job", "cron_get_history"]);
   assert.equal(JSON.stringify(body).includes("wake_render"), false);
+});
+
+
+test("Termux server_status is listed only when a VPC binding and separate internal token are configured", async () => {
+  const { worker } = loadWorker();
+  const plainEnv = oauthEnv();
+  const plain = await rpc(worker, { jsonrpc: "2.0", id: 30, method: "tools/list", params: {} }, plainEnv);
+  assert.deepEqual((await plain.json()).result.tools.map(tool => tool.name), [
+    "ping", "cron_list_jobs", "cron_get_job", "cron_get_history"
+  ]);
+
+  const binding = { fetch: async () => new Response("{}") };
+  const missingToken = await rpc(worker, { jsonrpc: "2.0", id: 31, method: "tools/list", params: {} }, {
+    ...plainEnv, TERMUX_STATUS: binding
+  });
+  assert.equal((await missingToken.json()).result.tools.some(tool => tool.name === "server_status"), false);
+
+  const reusedSecret = await rpc(worker, { jsonrpc: "2.0", id: 32, method: "tools/list", params: {} }, {
+    ...plainEnv, TERMUX_STATUS: binding, TERMUX_ADAPTER_TOKEN: plainEnv.JWT_SIGNING_KEY
+  });
+  assert.equal((await reusedSecret.json()).result.tools.some(tool => tool.name === "server_status"), false);
+
+  const ready = await rpc(worker, { jsonrpc: "2.0", id: 33, method: "tools/list", params: {} }, termuxEnv(binding));
+  assert.deepEqual((await ready.json()).result.tools.map(tool => tool.name), [
+    "ping", "cron_list_jobs", "cron_get_job", "cron_get_history", "server_status"
+  ]);
+
+  const health = await request(worker, "/health", { env: termuxEnv(binding) });
+  const healthBody = await health.json();
+  assert.equal(healthBody.termuxBackend, "ready");
+  assert.equal(healthBody.features.includes("server_status"), true);
+});
+
+test("Termux server_status calls the private VPC binding with a separate token and sanitizes the response", async () => {
+  let seen;
+  const binding = {
+    async fetch(privateRequest) {
+      const payload = await privateRequest.json();
+      seen = {
+        url: privateRequest.url,
+        method: privateRequest.method,
+        authorization: privateRequest.headers.get("Authorization"),
+        protocol: privateRequest.headers.get("MCP-Protocol-Version"),
+        accept: privateRequest.headers.get("Accept"),
+        payload
+      };
+      return new Response(JSON.stringify({
+        jsonrpc: "2.0",
+        id: payload.id,
+        result: {
+          content: [{ type: "text", text: "Workspace online: 2026-12-01T01:02:03.123456" }],
+          isError: false
+        }
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+  };
+  const { worker, OAuthState } = loadWorker();
+  const { ctx } = makeContext(OAuthState);
+  const env = termuxEnv(binding);
+  const issued = await issueAuthorizationCode(worker, env, ctx, "termux-vpc-client");
+  const tokenResponse = await exchangeCode(worker, env, ctx, issued);
+  assert.equal(tokenResponse.status, 200);
+  const accessToken = (await tokenResponse.json()).access_token;
+
+  const unauthenticated = await rpc(worker, {
+    jsonrpc: "2.0", id: 34, method: "tools/call",
+    params: { name: "server_status", arguments: {} }
+  }, env, ctx);
+  assert.equal(unauthenticated.status, 401);
+  assert.equal(seen, undefined);
+
+  const response = await rpc(worker, {
+    jsonrpc: "2.0", id: 35, method: "tools/call",
+    params: { name: "server_status", arguments: {} }
+  }, env, ctx, accessToken);
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.result.isError, false);
+  assert.deepEqual(body.result.structuredContent, {
+    status: "ok", service: "termux-mcp", timestamp: "2026-12-01T01:02:03.123456"
+  });
+  assert.equal(seen.url, "http://termux-status.internal/mcp");
+  assert.equal(seen.method, "POST");
+  assert.equal(seen.authorization, "Bearer TEST_ONLY_TERMUX_ADAPTER_TOKEN_0123456789");
+  assert.equal(seen.protocol, "2025-06-18");
+  assert.match(seen.accept, /application\\/json/);
+  assert.match(seen.accept, /text\\/event-stream/);
+  assert.equal(seen.payload.method, "tools/call");
+  assert.equal(seen.payload.params.name, "server_status");
+  assert.deepEqual(seen.payload.params.arguments, {});
+  assert.equal(JSON.stringify(body).includes("TEST_ONLY_TERMUX_ADAPTER_TOKEN"), false);
+});
+
+test("Termux server_status rejects arguments before making a VPC request", async () => {
+  let calls = 0;
+  const binding = { fetch: async () => { calls++; throw new Error("should not be called"); } };
+  const { worker, OAuthState } = loadWorker();
+  const { ctx } = makeContext(OAuthState);
+  const env = termuxEnv(binding);
+  const issued = await issueAuthorizationCode(worker, env, ctx, "termux-args-client");
+  const tokens = await (await exchangeCode(worker, env, ctx, issued)).json();
+  const response = await rpc(worker, {
+    jsonrpc: "2.0", id: 36, method: "tools/call",
+    params: { name: "server_status", arguments: { unexpected: true } }
+  }, env, ctx, tokens.access_token);
+  const body = await response.json();
+  assert.equal(body.result.isError, true);
+  assert.equal(body.result.structuredContent.code, "INVALID_TERMUX_ARGUMENTS");
+  assert.equal(calls, 0);
+});
+
+test("Termux server_status fails closed on malformed backend output", async () => {
+  const binding = {
+    async fetch(privateRequest) {
+      const payload = await privateRequest.json();
+      return new Response(JSON.stringify({
+        jsonrpc: "2.0", id: payload.id,
+        result: { content: [{ type: "text", text: "Workspace online: not-a-timestamp" }], isError: false }
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+  };
+  const { worker, OAuthState } = loadWorker();
+  const { ctx } = makeContext(OAuthState);
+  const env = termuxEnv(binding);
+  const issued = await issueAuthorizationCode(worker, env, ctx, "termux-invalid-response-client");
+  const tokens = await (await exchangeCode(worker, env, ctx, issued)).json();
+  const response = await rpc(worker, {
+    jsonrpc: "2.0", id: 37, method: "tools/call",
+    params: { name: "server_status", arguments: {} }
+  }, env, ctx, tokens.access_token);
+  const body = await response.json();
+  assert.equal(body.result.isError, true);
+  assert.equal(body.result.structuredContent.code, "TERMUX_BACKEND_INVALID_RESPONSE");
+  assert.doesNotMatch(JSON.stringify(body), /not-a-timestamp/);
+});
+
+test("Termux server_status is not callable when the Preview VPC binding is absent", async () => {
+  const { worker, OAuthState } = loadWorker();
+  const { ctx } = makeContext(OAuthState);
+  const env = oauthEnv();
+  const issued = await issueAuthorizationCode(worker, env, ctx, "termux-unconfigured-client");
+  const tokens = await (await exchangeCode(worker, env, ctx, issued)).json();
+  const response = await rpc(worker, {
+    jsonrpc: "2.0", id: 38, method: "tools/call",
+    params: { name: "server_status", arguments: {} }
+  }, env, ctx, tokens.access_token);
+  const body = await response.json();
+  assert.equal(body.result.isError, true);
+  assert.equal(body.result.structuredContent.code, "TERMUX_BACKEND_NOT_CONFIGURED");
 });
 
 test("MCP tool calls remain OAuth-protected", async () => {
