@@ -394,7 +394,7 @@ test("OAuth authorization page describes Cloudflare MCP and not the retired Rend
     response_type: "code", client_id: "smoke-client",
     redirect_uri: "https://chatgpt.com/connector_platform_oauth_redirect",
     code_challenge: "A".repeat(43), code_challenge_method: "S256",
-    scope: "wake", resource: origin
+    scope: "wake", state: "smoke-state", resource: origin
   });
   const response = await request(worker, "/oauth/authorize?" + params.toString());
   assert.equal(response.status, 200);
@@ -424,6 +424,41 @@ test("CORS rejects unknown origins instead of reflecting them", async () => {
   assert.equal(response.headers.get("Access-Control-Allow-Origin"), null);
 });
 
+test("OAuth rejects missing CSRF state and unsupported scopes", async () => {
+  const { worker } = loadWorker();
+  const base = {
+    response_type: "code",
+    client_id: "smoke-client",
+    redirect_uri: "https://chatgpt.com/connector_platform_oauth_redirect",
+    code_challenge: "A".repeat(43),
+    code_challenge_method: "S256",
+    resource: origin
+  };
+  const noState = await request(worker, "/oauth/authorize?" + new URLSearchParams({ ...base, scope: "wake" }).toString());
+  assert.equal(noState.status, 400);
+  const extraScope = await request(worker, "/oauth/authorize?" + new URLSearchParams({ ...base, state: "smoke-state", scope: "wake admin" }).toString());
+  assert.equal(extraScope.status, 400);
+});
+
+test("OAuth refuses identical password and JWT signing secrets", async () => {
+  const { worker } = loadWorker();
+  const params = new URLSearchParams({
+    response_type: "code", client_id: "smoke-client",
+    redirect_uri: "https://chatgpt.com/connector_platform_oauth_redirect",
+    code_challenge: "A".repeat(43), code_challenge_method: "S256",
+    scope: "wake", state: "smoke-state", resource: origin
+  });
+  const shared = "TEST_ONLY_SHARED_SECRET_VALUE_0123456789";
+  const form = new URLSearchParams({ ...Object.fromEntries(params.entries()), password: shared });
+  const response = await request(worker, "/oauth/authorize", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: form.toString(),
+    env: { OAUTH_PASSWORD: shared, JWT_SIGNING_KEY: shared }
+  });
+  assert.equal(response.status, 503);
+});
+
 test("OAuth form endpoints reject oversized bodies", async () => {
   const { worker } = loadWorker();
   const oversized = "x".repeat(17_000);
@@ -449,7 +484,7 @@ test("OAuth authorization fails closed when the legacy shared secret is the only
     response_type: "code", client_id: "smoke-client",
     redirect_uri: "https://chatgpt.com/connector_platform_oauth_redirect",
     code_challenge: "A".repeat(43), code_challenge_method: "S256",
-    scope: "wake", resource: origin
+    scope: "wake", state: "smoke-state", resource: origin
   });
   const form = new URLSearchParams({ ...Object.fromEntries(params.entries()), password: "TEST_ONLY_RELAY_ACCESS_TOKEN_0123456789" });
   const response = await request(worker, "/oauth/authorize", {
