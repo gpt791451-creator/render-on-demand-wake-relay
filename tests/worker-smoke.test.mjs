@@ -221,7 +221,8 @@ async function refreshToken(worker, env, ctx, clientId, token) {
 test("Wrangler config declares an isolated SQLite Durable Object for OAuth state", () => {
   assert.match(wranglerConfig, /^name = "render-on-demand-wake-relay"$/m);
   assert.ok(wranglerConfig.includes('main = "src/index.js"'));
-  assert.ok(wranglerConfig.includes("previews = {}"));
+  assert.ok(wranglerConfig.includes("[previews.vars]"));
+  assert.match(wranglerConfig, /OAUTH_STATE_PROBE\s*=\s*"true"/);
   assert.match(wranglerConfig, /new_sqlite_classes\s*=\s*\[\s*"OAuthState"\s*\]/);
 });
 
