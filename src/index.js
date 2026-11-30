@@ -298,7 +298,7 @@ function loginPage(p, errorText = "") {
   const error = errorText ? '<p role="alert" style="color:#b42318">' + htmlEscape(errorText) + "</p>" : "";
   const page = '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
     '<title>Authorize Cloudflare MCP</title><body style="font:16px system-ui;max-width:440px;margin:8vh auto;padding:24px;color:#222">' +
-    '<h2>Connect Cloudflare MCP</h2><p>Enter the private Cloudflare access password to authorize ChatGPT to use the read-only cron-job.org tools exposed by this Worker.</p>' +
+    '<h2>Connect Cloudflare MCP</h2><p>Enter the private Cloudflare access password to authorize ChatGPT to use the read-only tools enabled on this Worker.</p>' +
     error + '<form method="post" action="/oauth/authorize">' + hidden +
     '<label for="password">Cloudflare access password</label><br><input id="password" name="password" type="password" autocomplete="current-password" required style="box-sizing:border-box;width:100%;padding:12px;margin:10px 0 18px">' +
     '<button type="submit" style="padding:12px 18px">Authorize</button></form>' +
@@ -544,6 +544,81 @@ function cronTools() {
     }
   ];
 }
+
+function termuxBackendReady(env) {
+  const binding = env?.TERMUX_STATUS;
+  const token = String(env?.TERMUX_ADAPTER_TOKEN || "").trim();
+  const password = String(env?.OAUTH_PASSWORD || "").trim();
+  const signingKey = String(env?.JWT_SIGNING_KEY || "").trim();
+  return typeof binding?.fetch === "function" &&
+    token.length >= 32 &&
+    token !== password &&
+    token !== signingKey;
+}
+function termuxTools() {
+  return [{
+    name: "server_status",
+    description: "Read the current Termux MCP server status timestamp. Read-only; does not expose process, environment, filesystem, or tool inventory.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    securitySchemes: [{ type: "oauth2", scopes: [SCOPE] }]
+  }];
+}
+async function callTermuxTool(name, args, env) {
+  if (name !== "server_status") throw new Error("UNKNOWN_TOOL");
+  if (!termuxBackendReady(env)) throw new Error("TERMUX_BACKEND_NOT_CONFIGURED");
+  if (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).length !== 0) {
+    throw new Error("INVALID_TERMUX_ARGUMENTS");
+  }
+  const id = "termux-" + randomId(12);
+  const payload = {
+    jsonrpc: "2.0",
+    id,
+    method: "tools/call",
+    params: { name: "server_status", arguments: {} }
+  };
+  let response;
+  try {
+    response = await env.TERMUX_STATUS.fetch(new Request("http://termux-status.internal/mcp", {
+      method: "POST",
+      headers: {
+        "Authorization": "Bearer " + String(env.TERMUX_ADAPTER_TOKEN).trim(),
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "MCP-Protocol-Version": PROTOCOL_VERSION
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(8000)
+    }));
+  } catch {
+    throw new Error("TERMUX_BACKEND_UNAVAILABLE");
+  }
+  if (!response.ok) {
+    try { await response.body?.cancel(); } catch {}
+    throw new Error("TERMUX_BACKEND_UNAVAILABLE");
+  }
+  const contentType = response.headers.get("content-type") || "";
+  if (!contentType.toLowerCase().includes("application/json")) {
+    try { await response.body?.cancel(); } catch {}
+    throw new Error("TERMUX_BACKEND_INVALID_RESPONSE");
+  }
+  let raw;
+  try { raw = await response.text(); } catch { throw new Error("TERMUX_BACKEND_INVALID_RESPONSE"); }
+  if (raw.length > 8192) throw new Error("TERMUX_BACKEND_INVALID_RESPONSE");
+  let body;
+  try { body = JSON.parse(raw); } catch { throw new Error("TERMUX_BACKEND_INVALID_RESPONSE"); }
+  const result = body?.result;
+  if (!body || body.jsonrpc !== "2.0" || body.id !== id || body.error ||
+      !result || result.isError !== false ||
+      Object.keys(result).sort().join(",") !== "content,isError" ||
+      !Array.isArray(result.content) || result.content.length !== 1 ||
+      result.content[0]?.type !== "text" || typeof result.content[0].text !== "string") {
+    throw new Error("TERMUX_BACKEND_INVALID_RESPONSE");
+  }
+  const match = /^Workspace online: (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})?)$/.exec(result.content[0].text);
+  if (!match) throw new Error("TERMUX_BACKEND_INVALID_RESPONSE");
+  return { status: "ok", service: "termux-mcp", timestamp: match[1] };
+}
+
 async function callCronTool(name, args, env) {
   if (name === "ping") {
     return {
@@ -575,13 +650,15 @@ async function handleRpc(request, env, url, ctx) {
     return json({ jsonrpc: "2.0", id, result: {
       protocolVersion: PROTOCOL_VERSION,
       capabilities: { tools: {} },
-      serverInfo: { name: "cloudflare-cron-job-org-mcp", version: "1.4.1" },
-      instructions: "This Cloudflare-hosted MCP server provides read-only access to cron-job.org jobs and execution history. Use ping to check configuration, cron_list_jobs to list jobs, cron_get_job for job details, and cron_get_history for execution history. It does not create, update, enable, disable, delete, or manually trigger jobs. The Worker has no Render dependency and no scheduled keep-alive task."
+      serverInfo: { name: "cloudflare-mcp-gateway", version: "1.5.0" },
+      instructions: "This Cloudflare-hosted MCP gateway provides read-only access to cron-job.org jobs and execution history. If a Preview VPC service binding and a separate internal credential are configured, it also exposes the read-only Termux server_status tool. It does not create, update, enable, disable, delete, or manually trigger cron jobs."
     }});
   }
   if (body.method === "ping") return json({ jsonrpc: "2.0", id, result: {} });
   if (body.method === "tools/list") {
-    return json({ jsonrpc: "2.0", id, result: { tools: cronTools() }});
+    const tools = cronTools();
+    if (termuxBackendReady(env)) tools.push(...termuxTools());
+    return json({ jsonrpc: "2.0", id, result: { tools }});
   }
   if (body.method === "tools/call") {
     const auth = await validAccess(request, env, url.origin, ctx);
@@ -595,7 +672,9 @@ async function handleRpc(request, env, url, ctx) {
     const params = body.params || {};
     const name = params.name;
     try {
-      const result = await callCronTool(name, params.arguments || {}, env);
+      const result = name === "server_status"
+        ? await callTermuxTool(name, params.arguments || {}, env)
+        : await callCronTool(name, params.arguments || {}, env);
       return json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result, isError: false }});
     } catch (error) {
       const message = String(error?.message || "TOOL_FAILED");
@@ -604,6 +683,10 @@ async function handleRpc(request, env, url, ctx) {
         : message === "CRON_API_AUTH_FAILED" ? "cron-job.org rejected the API key. Verify the secret in Cloudflare."
         : message === "CRON_API_RATE_LIMITED" ? "cron-job.org API quota or rate limit was reached."
         : message === "INVALID_JOB_ID" ? "job_id must be a positive integer."
+        : message === "TERMUX_BACKEND_NOT_CONFIGURED" ? "The private Termux status backend is not configured in this Preview."
+        : message === "INVALID_TERMUX_ARGUMENTS" ? "server_status does not accept arguments."
+        : message === "TERMUX_BACKEND_INVALID_RESPONSE" ? "The private Termux backend returned an invalid response."
+        : message === "TERMUX_BACKEND_UNAVAILABLE" ? "The private Termux status backend is temporarily unavailable."
         : message.startsWith("CRON_API_HTTP_") ? "cron-job.org API returned HTTP " + message.slice("CRON_API_HTTP_".length) + "."
         : "The requested MCP tool could not complete." };
       return json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result, isError: true }});
@@ -626,11 +709,15 @@ export default {
           oauthState = "unavailable";
         }
       }
+      const termuxReady = termuxBackendReady(env);
+      const features = ["cron_list_jobs", "cron_get_job", "cron_get_history", "ping"];
+      if (termuxReady) features.push("server_status");
       return json({
         status: oauthState === "unavailable" ? "degraded" : "ok",
-        service: "render-on-demand-wake-relay",
-        version: "1.4.1",
-        features: ["cron_list_jobs", "cron_get_job", "cron_get_history", "ping"],
+        service: "cloudflare-mcp-gateway",
+        version: "1.5.0",
+        features,
+        termuxBackend: termuxReady ? "ready" : "not_configured",
         oauthState,
         tokenRotation: true
       }, oauthState === "unavailable" ? 503 : 200, corsHeaders(request, url.origin));
