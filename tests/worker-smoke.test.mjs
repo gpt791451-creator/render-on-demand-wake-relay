@@ -238,9 +238,20 @@ test("health endpoint reports OAuth state and migration version", async () => {
   const body = await response.json();
   assert.equal(body.status, "ok");
   assert.equal(body.version, "1.4.1");
-  assert.equal(body.oauthState, "sqlite-durable-object");
+  assert.equal(body.oauthState, "configured");
   assert.equal(body.tokenRotation, true);
   assert.deepEqual(body.features, ["cron_list_jobs", "cron_get_job", "cron_get_history", "ping"]);
+});
+
+test("Preview health probes the actual OAuth Durable Object and fails closed", async () => {
+  const { worker, OAuthState } = loadWorker();
+  const { ctx } = makeContext(OAuthState);
+  const ready = await request(worker, "/health", { env: { OAUTH_STATE_PROBE: "true" }, ctx });
+  assert.equal(ready.status, 200);
+  assert.equal((await ready.json()).oauthState, "ready");
+  const unavailable = await request(worker, "/health", { env: { OAUTH_STATE_PROBE: "true" } });
+  assert.equal(unavailable.status, 503);
+  assert.equal((await unavailable.json()).oauthState, "unavailable");
 });
 
 test("MCP initialize negotiates the expected protocol", async () => {
