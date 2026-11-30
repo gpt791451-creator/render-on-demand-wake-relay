@@ -22,6 +22,11 @@ function fromB64url(value) {
 function encodeJson(value) {
   return b64url(new TextEncoder().encode(JSON.stringify(value)));
 }
+function oauthSecretsReady(env) {
+  const password = (env.OAUTH_PASSWORD || "").trim();
+  const signingKey = (env.JWT_SIGNING_KEY || "").trim();
+  return password.length >= 32 && signingKey.length >= 32 && password !== signingKey;
+}
 async function hmacKey(env) {
   const secret = (env.JWT_SIGNING_KEY || "").trim();
   if (secret.length < 32) throw new Error("OAuth signing secret is not configured.");
@@ -283,7 +288,8 @@ function validAuthorize(p, origin) {
     validRedirect(p.redirect_uri) &&
     p.code_challenge_method === "S256" &&
     /^[A-Za-z0-9_-]{43,128}$/.test(p.code_challenge) &&
-    p.scope.split(/\s+/).includes(SCOPE) &&
+    p.scope === SCOPE &&
+    p.state.length > 0 && p.state.length <= 512 &&
     validResource(p.resource, origin);
 }
 function loginPage(p, errorText = "") {
@@ -315,7 +321,7 @@ async function handleAuthorize(request, env, url) {
   if (!validAuthorize(p, url.origin)) return oauthError("invalid_request", "The authorization request is invalid.");
   const supplied = String(form.get("password") || "");
   const expected = (env.OAUTH_PASSWORD || "").trim();
-  if (expected.length < 32) return oauthError("server_error", "Preview OAuth password is not configured.", 503);
+  if (!oauthSecretsReady(env)) return oauthError("server_error", "Two distinct OAuth Preview secrets are required.", 503);
   if (supplied.length !== expected.length || !constantTimeEqual(supplied, expected)) {
     return loginPage(p, "Incorrect Cloudflare MCP access password.");
   }
@@ -380,6 +386,7 @@ async function handleToken(request, env, url, ctx) {
   if (!validResource(resource, url.origin)) return oauthError("invalid_target", "The resource parameter does not match this MCP server.");
   const clientId = form.get("client_id") || "";
   const now = Math.floor(Date.now() / 1000);
+  if (!oauthSecretsReady(env)) return oauthError("server_error", "Two distinct OAuth Preview secrets are required.", 503);
   try {
     await hmacKey(env);
   } catch {
