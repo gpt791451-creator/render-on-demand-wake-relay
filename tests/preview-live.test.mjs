@@ -50,7 +50,9 @@ test("live Preview health is reachable and reports the expected migration versio
   assert.equal(response.status, 200);
   const health = await response.json();
   assert.equal(health.status, "ok");
-  assert.equal(health.version, "1.3.0");
+  assert.equal(health.version, "1.4.0");
+  assert.equal(health.oauthState, "sqlite-durable-object");
+  assert.equal(health.tokenRotation, true);
   assert.deepEqual(health.features, [
     "cron_list_jobs",
     "cron_get_job",
@@ -89,7 +91,7 @@ test("live Preview MCP initialize and tools/list expose the expected four tools"
   assert.equal(initialized.status, 200);
   const initBody = await initialized.json();
   assert.equal(initBody.result.protocolVersion, "2025-06-18");
-  assert.equal(initBody.result.serverInfo.version, "1.3.0");
+  assert.equal(initBody.result.serverInfo.version, "1.4.0");
 
   const listed = await rpc({
     jsonrpc: "2.0",
@@ -115,4 +117,22 @@ test("live Preview rejects unauthenticated MCP tool calls", async () => {
     params: { name: "ping", arguments: {} }
   });
   assert.equal(response.status, 401);
+});
+
+
+test("live Preview CORS allows ChatGPT and rejects unknown origins", async () => {
+  await waitForPreview();
+  const allowed = await fetch(new URL("/health", preview), {
+    headers: { Origin: "https://chatgpt.com" },
+    signal: AbortSignal.timeout(10_000)
+  });
+  assert.equal(allowed.status, 200);
+  assert.equal(allowed.headers.get("Access-Control-Allow-Origin"), "https://chatgpt.com");
+
+  const rejected = await fetch(new URL("/health", preview), {
+    headers: { Origin: "https://attacker.example" },
+    signal: AbortSignal.timeout(10_000)
+  });
+  assert.equal(rejected.status, 403);
+  assert.equal(rejected.headers.get("Access-Control-Allow-Origin"), null);
 });
