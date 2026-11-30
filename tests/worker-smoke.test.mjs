@@ -232,6 +232,11 @@ test("Worker source no longer uses the shared legacy OAuth secret", () => {
   assert.match(source, /JWT_SIGNING_KEY/);
 });
 
+test("migration Worker contains no Render wake dependency or scheduled trigger", () => {
+  assert.doesNotMatch(source, /wake_render|wakeRender|RENDER_HEALTH_URL|render\.com/i);
+  assert.doesNotMatch(wranglerConfig, /cron_triggers|\[triggers\]|crons\s*=/i);
+});
+
 test("health endpoint reports OAuth state and migration version", async () => {
   const { worker } = loadWorker();
   const response = await request(worker, "/health");
