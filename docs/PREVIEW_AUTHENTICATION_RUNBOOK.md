@@ -7,7 +7,7 @@ Updated: 2026-11-30
 - Migration branch: `cloudflare-native-migration`
 - Pull request: #1, open, not merged.
 - Preview URL: `https://cloudflare-native-migration-render-on-demand-wake-relay.gpt791451.workers.dev`
-- The last previously observed Preview deployment succeeded for commit `adb684e`; the OAuth hardening commits now being added require a new Preview build and live smoke run.
+- Hardened Preview version `1.4.1` is now live. GitHub Actions run #79 (`46459740247`) passed 24/24 isolated tests and 5/5 live Preview tests; the live `/health` probe returned `oauthState=ready`, proving the Preview-local SQLite Durable Object was instantiated and its schema initialized.
 - Production `main`, its secrets, the legacy Render service, and cron-job.org jobs remain untouched.
 - The migration branch is not approved for Production merge or deployment.
 
@@ -83,9 +83,9 @@ Do not copy Production `CRON_JOB_ORG_API_KEY` into Preview. Only if a separate P
 
 - [x] Migration branch removes the Render wake path and retains only the four read-only cron tools.
 - [x] Earlier Preview build succeeded for commit `adb684e` (pre-hardening).
-- [ ] New Preview build succeeds with the SQLite Durable Object migration.
-- [ ] New isolated CI suite passes.
-- [ ] Live Preview health, OAuth metadata, MCP initialize, tools/list, unauthenticated 401, and CORS tests pass.
+- [x] Hardened Preview build succeeds with the SQLite Durable Object migration; Preview-only health probe reports `oauthState=ready`.
+- [x] GitHub Actions run #79: 24/24 isolated tests and 5/5 live Preview tests passed (29/29 total).
+- [x] Live Preview health version 1.4.1, OAuth metadata, MCP initialize, tools/list, unauthenticated 401, and strict CORS tests pass.
 - [ ] Preview-only authenticated OAuth Authorization Code + PKCE succeeds live.
 - [ ] Preview refresh-token exchange succeeds live.
 - [ ] Separate ChatGPT Preview connector calls authenticated `ping`.
@@ -97,3 +97,17 @@ Do not merge PR #1, deploy Production, change Production secrets, retire Render,
 ## Architecture boundary
 
 This Worker is an edge-hosted MCP endpoint with four specific tools. It is not a general-purpose Termux/mobile-device control plane. A Termux HTTP MCP adapter and Cloudflare Workers VPC integration remain a separate workstream with their own source-parity, tunnel, and Preview gates.
+
+
+## Latest verified Preview evidence — 2026-11-30
+
+GitHub Actions run #79 (`46459740247`) completed successfully:
+- Isolated Worker tests: 24 passed, 0 failed.
+- Live Preview tests: 5 passed, 0 failed.
+- Live health test waited for version `1.4.1` and `oauthState=ready`; first probe took approximately 16 seconds, then the Preview-local Durable Object responded successfully.
+- Live OAuth metadata discovery: both endpoints HTTP 200.
+- Live MCP initialize/tools/list: HTTP 200, exactly four expected tools.
+- Unauthenticated tools/call: HTTP 401.
+- CORS: ChatGPT origin allowed; unknown origin rejected.
+
+The run did not perform authenticated OAuth because the Preview-only `OAUTH_PASSWORD` and `JWT_SIGNING_KEY` have not been set. No Production secret was read or copied. The PR remains open and unmerged.
