@@ -568,7 +568,7 @@ async function handleRpc(request, env, url, ctx) {
     return json({ jsonrpc: "2.0", id, result: {
       protocolVersion: PROTOCOL_VERSION,
       capabilities: { tools: {} },
-      serverInfo: { name: "cloudflare-cron-job-org-mcp", version: "1.4.0" },
+      serverInfo: { name: "cloudflare-cron-job-org-mcp", version: "1.4.1" },
       instructions: "This Cloudflare-hosted MCP server provides read-only access to cron-job.org jobs and execution history. Use ping to check configuration, cron_list_jobs to list jobs, cron_get_job for job details, and cron_get_history for execution history. It does not create, update, enable, disable, delete, or manually trigger jobs. The Worker has no Render dependency and no scheduled keep-alive task."
     }});
   }
@@ -609,7 +609,7 @@ export default {
     const url = new URL(request.url);
     if (!isAllowedOrigin(request, url.origin)) return new Response("Origin not allowed", { status: 403, headers: { "Cache-Control": "no-store", "Vary": "Origin" } });
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders(request, url.origin) });
-    if (url.pathname === "/health" && request.method === "GET") return json({ status: "ok", service: "render-on-demand-wake-relay", version: "1.4.0", features: ["cron_list_jobs", "cron_get_job", "cron_get_history", "ping"], oauthState: "sqlite-durable-object", tokenRotation: true }, 200, corsHeaders(request, url.origin));
+    if (url.pathname === "/health" && request.method === "GET") return json({ status: "ok", service: "render-on-demand-wake-relay", version: "1.4.1", features: ["cron_list_jobs", "cron_get_job", "cron_get_history", "ping"], oauthState: "sqlite-durable-object", tokenRotation: true }, 200, corsHeaders(request, url.origin));
     if (url.pathname === "/.well-known/oauth-protected-resource" && request.method === "GET") return json(resourceMetadata(url.origin), 200, corsHeaders(request, url.origin));
     if (url.pathname === "/.well-known/oauth-authorization-server" && request.method === "GET") return json(oauthMetadata(url.origin), 200, corsHeaders(request, url.origin));
     if (url.pathname === "/oauth/register") return request.method === "POST" ? handleRegister(request) : new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } });
