@@ -2,7 +2,8 @@ name = "render-on-demand-wake-relay"
 main = "src/index.js"
 compatibility_date = "2026-11-25"
 workers_dev = true
-previews = {}
+[previews.vars]
+OAUTH_STATE_PROBE = "true"
 
 [[migrations]]
 tag = "v1"
