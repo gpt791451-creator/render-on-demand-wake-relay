@@ -24,7 +24,7 @@ A SQLite-backed Durable Object named `OAuthState` stores:
 - refresh-token identifier hashes and token families;
 - refresh rotation state and family revocation state.
 
-The Worker uses `ctx.exports` to access the class. Cloudflare automatically provisions isolated Durable Object namespaces/storage for each Preview; each Preview has separate state. The Worker fails closed if the state service is unavailable. Refresh-token reuse revokes the family, and protected calls check that the family remains active.
+The Worker uses `ctx.exports` to access the class. Cloudflare automatically provisions isolated Durable Object namespaces/storage for each Preview; each Preview has separate state. The Preview-only `OAUTH_STATE_PROBE=true` flag makes `/health` execute a read-only state lookup, so live smoke tests verify the Durable Object is actually provisioned and its SQLite schema initializes. Production has no probe flag. The Worker fails closed if the state service is unavailable. Refresh-token reuse revokes the family, and protected calls check that the family remains active.
 
 CORS is an exact allowlist for `https://chatgpt.com` and `https://chat.openai.com`, plus same-origin requests. Unknown origins are rejected; the Worker no longer reflects arbitrary Origin headers.
 
