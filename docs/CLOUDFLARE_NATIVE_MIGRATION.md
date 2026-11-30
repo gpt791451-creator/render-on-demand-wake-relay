@@ -221,3 +221,13 @@ Production remains on `main` and its existing deployment until the Preview, OAut
 ### Preview Durable Object readiness probe
 
 The Preview config sets `OAUTH_STATE_PROBE=true` under `[previews.vars]` only. The public `/health` route then performs a read-only lookup against the Preview-local `OAuthState` Durable Object and returns `oauthState=ready` only after the class has been instantiated and its SQLite schema is available. If the object/storage is unavailable, Preview health returns HTTP 503. The top-level Production configuration does not set this flag, so the probe is not enabled by this branch's Production configuration. The live Preview test waits for `version=1.4.1` and `oauthState=ready` before running the remaining assertions.
+
+
+## Verified hardened Preview — 2026-11-30
+
+- Preview runtime reports version `1.4.1`.
+- Preview-only `OAUTH_STATE_PROBE=true` causes `/health` to perform a read-only call to the SQLite Durable Object. Live health returned `oauthState=ready`; this proves the Preview-local namespace was provisioned, the DO class instantiated, and the schema initialization/query succeeded.
+- GitHub Actions run #79 (`46459740247`) passed 24/24 isolated Worker tests and 5/5 live Preview tests (29/29 total).
+- Live Preview checks passed: health, OAuth protected-resource metadata, authorization-server metadata, MCP initialize, tools/list with the four expected read-only tools, unauthenticated tools/call rejected with 401, exact ChatGPT CORS origin accepted, unknown origin rejected.
+- Authenticated OAuth/PKCE and refresh were not run live because separate Preview-only `OAUTH_PASSWORD` and `JWT_SIGNING_KEY` still need to be configured privately. No Production secrets were accessed.
+- PR #1 remains OPEN and NOT MERGED. Production `main`, Production secrets, Render service, and cron-job.org jobs remain untouched.
