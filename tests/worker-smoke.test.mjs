@@ -134,10 +134,13 @@ async function request(worker, path, { method = "GET", body, headers = {}, env =
     ...(body === undefined ? {} : { body })
   }), env, ctx);
 }
-async function rpc(worker, payload, env = {}, ctx) {
+async function rpc(worker, payload, env = {}, ctx, bearerToken) {
   return request(worker, "/mcp", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      ...(bearerToken ? { Authorization: "Bearer " + bearerToken } : {})
+    },
     body: JSON.stringify(payload),
     env,
     ctx
@@ -278,13 +281,20 @@ test("cron inspection tools use only fixed-host GET requests and redact the API 
       : (() => { throw new Error("Unexpected upstream URL"); })();
     return new Response(JSON.stringify(payload), { status: 200, headers: { "Content-Type": "application/json" } });
   };
-  const { worker } = loadWorker({ fetchImpl: mockFetch });
+  const { worker, OAuthState } = loadWorker({ fetchImpl: mockFetch });
   const env = oauthEnv();
-  const { ctx } = makeContext(loadWorker().OAuthState);
+  const { ctx } = makeContext(OAuthState);
+  const issued = await issueAuthorizationCode(worker, env, ctx);
+  const tokenResponse = await exchangeCode(worker, env, ctx, issued);
+  assert.equal(tokenResponse.status, 200);
+  const accessToken = (await tokenResponse.json()).access_token;
+  const outputBodies = [];
   for (const [i, [name, args]] of [["cron_list_jobs", {}], ["cron_get_job", { job_id: 42 }], ["cron_get_history", { job_id: 42 }]].entries()) {
-    const response = await rpc(worker, { jsonrpc: "2.0", id: 10 + i, method: "tools/call", params: { name, arguments: args } }, env, ctx);
+    const response = await rpc(worker, { jsonrpc: "2.0", id: 10 + i, method: "tools/call", params: { name, arguments: args } }, env, ctx, accessToken);
     assert.equal(response.status, 200);
-    assert.equal((await response.json()).result.isError, false);
+    const body = await response.json();
+    outputBodies.push(body);
+    assert.equal(body.result.isError, false);
   }
   assert.deepEqual(requests.map(r => r.url), [
     "https://api.cron-job.org/jobs",
@@ -293,17 +303,21 @@ test("cron inspection tools use only fixed-host GET requests and redact the API 
   ]);
   assert.equal(requests.every(r => r.method === "GET"), true);
   assert.equal(requests.every(r => r.authorization === "Bearer TEST_ONLY_CRON_API_KEY"), true);
-  assert.equal(JSON.stringify(requests).includes("TEST_ONLY_CRON_API_KEY"), true);
+  assert.equal(JSON.stringify(outputBodies).includes("TEST_ONLY_CRON_API_KEY"), false);
 });
 
 test("invalid cron job IDs fail before any upstream request", async () => {
   let outboundCalls = 0;
   const { worker, OAuthState } = loadWorker({ fetchImpl: async () => { outboundCalls++; throw new Error("Unexpected upstream call"); } });
   const { ctx } = makeContext(OAuthState);
+  const env = oauthEnv();
+  const issued = await issueAuthorizationCode(worker, env, ctx);
+  const tokenResponse = await exchangeCode(worker, env, ctx, issued);
+  const accessToken = (await tokenResponse.json()).access_token;
   const response = await rpc(worker, {
     jsonrpc: "2.0", id: 20, method: "tools/call",
     params: { name: "cron_get_job", arguments: { job_id: 0 } }
-  }, oauthEnv(), ctx);
+  }, env, ctx, accessToken);
   assert.equal(response.status, 200);
   const body = await response.json();
   assert.equal(body.result.isError, true);
