@@ -306,8 +306,12 @@ async function handleAuthorize(request, env, url) {
     return loginPage(p);
   }
   if (request.method !== "POST") return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, POST" } });
-  const form = await request.formData();
-  const p = authorizeParams(new URLSearchParams(Object.fromEntries([...form.entries()].filter(([k]) => k !== "password"))), url.origin);
+  const contentType = request.headers.get("Content-Type") || "";
+  if (!contentType.toLowerCase().includes("application/x-www-form-urlencoded")) return oauthError("invalid_request", "Expected form-encoded authorization request.");
+  const rawForm = await request.text();
+  if (rawForm.length > 16_384) return oauthError("invalid_request", "Authorization request is too large.", 413);
+  const form = new URLSearchParams(rawForm);
+  const p = authorizeParams(new URLSearchParams([...form.entries()].filter(([k]) => k !== "password")), url.origin);
   if (!validAuthorize(p, url.origin)) return oauthError("invalid_request", "The authorization request is invalid.");
   const supplied = String(form.get("password") || "");
   const expected = (env.OAUTH_PASSWORD || "").trim();
@@ -368,7 +372,9 @@ async function handleToken(request, env, url, ctx) {
   if (!contentType.toLowerCase().includes("application/x-www-form-urlencoded")) return oauthError("invalid_request", "Expected form-encoded token request.");
   const declaredLength = Number(request.headers.get("Content-Length") || 0);
   if (declaredLength > 16_384) return oauthError("invalid_request", "Token request is too large.", 413);
-  const form = new URLSearchParams(await request.text());
+  const rawBody = await request.text();
+  if (rawBody.length > 16_384) return oauthError("invalid_request", "Token request is too large.", 413);
+  const form = new URLSearchParams(rawBody);
   const grant = form.get("grant_type");
   const resource = form.get("resource") || "";
   if (!validResource(resource, url.origin)) return oauthError("invalid_target", "The resource parameter does not match this MCP server.");
