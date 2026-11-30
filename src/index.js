@@ -609,7 +609,25 @@ export default {
     const url = new URL(request.url);
     if (!isAllowedOrigin(request, url.origin)) return new Response("Origin not allowed", { status: 403, headers: { "Cache-Control": "no-store", "Vary": "Origin" } });
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders(request, url.origin) });
-    if (url.pathname === "/health" && request.method === "GET") return json({ status: "ok", service: "render-on-demand-wake-relay", version: "1.4.1", features: ["cron_list_jobs", "cron_get_job", "cron_get_history", "ping"], oauthState: "sqlite-durable-object", tokenRotation: true }, 200, corsHeaders(request, url.origin));
+    if (url.pathname === "/health" && request.method === "GET") {
+      let oauthState = "configured";
+      if (env.OAUTH_STATE_PROBE === "true") {
+        try {
+          await oauthStateStub(ctx).isFamilyActive("health-probe");
+          oauthState = "ready";
+        } catch {
+          oauthState = "unavailable";
+        }
+      }
+      return json({
+        status: oauthState === "unavailable" ? "degraded" : "ok",
+        service: "render-on-demand-wake-relay",
+        version: "1.4.1",
+        features: ["cron_list_jobs", "cron_get_job", "cron_get_history", "ping"],
+        oauthState,
+        tokenRotation: true
+      }, oauthState === "unavailable" ? 503 : 200, corsHeaders(request, url.origin));
+    }
     if (url.pathname === "/.well-known/oauth-protected-resource" && request.method === "GET") return json(resourceMetadata(url.origin), 200, corsHeaders(request, url.origin));
     if (url.pathname === "/.well-known/oauth-authorization-server" && request.method === "GET") return json(oauthMetadata(url.origin), 200, corsHeaders(request, url.origin));
     if (url.pathname === "/oauth/register") return request.method === "POST" ? handleRegister(request) : new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } });
