@@ -237,7 +237,7 @@ test("health endpoint reports OAuth state and migration version", async () => {
   assert.equal(response.status, 200);
   const body = await response.json();
   assert.equal(body.status, "ok");
-  assert.equal(body.version, "1.4.0");
+  assert.equal(body.version, "1.4.1");
   assert.equal(body.oauthState, "sqlite-durable-object");
   assert.equal(body.tokenRotation, true);
   assert.deepEqual(body.features, ["cron_list_jobs", "cron_get_job", "cron_get_history", "ping"]);
@@ -252,7 +252,7 @@ test("MCP initialize negotiates the expected protocol", async () => {
   assert.equal(response.status, 200);
   const body = await response.json();
   assert.equal(body.result.protocolVersion, "2025-06-18");
-  assert.equal(body.result.serverInfo.version, "1.4.0");
+  assert.equal(body.result.serverInfo.version, "1.4.1");
 });
 
 test("tools/list exposes only the four retained MCP tools", async () => {
