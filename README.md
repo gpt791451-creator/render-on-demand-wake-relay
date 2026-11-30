@@ -39,3 +39,7 @@ See [docs/PREVIEW_AUTHENTICATION_RUNBOOK.md](docs/PREVIEW_AUTHENTICATION_RUNBOOK
 - When configured, the Worker sends only `tools/call server_status` to the private adapter, with `MCP-Protocol-Version: 2025-06-18` and a separate Preview-only `TERMUX_ADAPTER_TOKEN`. The adapter exposes only `server_status`; no shell, file, process or mutation tools are routed.
 - The internal token must be at least 32 characters and distinct from both OAuth secrets. It is never committed to source control or returned to ChatGPT.
 - See `docs/TERMUX_VPC_BINDING_PREVIEW.md`. No Production binding or deployment is part of this step.
+
+
+## Existing ChatGPT app connection
+A private `Cloudflare Cron Inspector` app already exists and its `.mcp.json` points to this Preview Worker's `/mcp` endpoint using Streamable HTTP, OAuth DCR and `offline_access`. Reuse that existing app connection; do not create a second custom MCP connection or change its endpoint. Once the VPC binding and internal token are configured, the Worker will expose `server_status` in `tools/list`. ChatGPT keeps a reviewed/frozen tool snapshot, so refresh the existing app's tool list and review the new action before use. OpenAI's current help documentation says custom MCP connection setup is web-only and plan availability varies; test the existing app on the supported web surface first, then verify whether the existing app can also be invoked from mobile.
