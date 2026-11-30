@@ -5,7 +5,7 @@ This repository contains the Cloudflare Worker that serves the existing ChatGPT 
 - MCP endpoint: `/mcp` (Streamable HTTP)
 - Health endpoint: `/health`
 - OAuth metadata and authorization endpoints remain on this Worker.
-- Current MCP tools: `ping`, `cron_list_jobs`, `cron_get_job`, and `cron_get_history`.
+- Current MCP tools: `ping`, `cron_list_jobs`, `cron_get_job`, and `cron_get_history`. The optional `server_status` tool appears only when a dedicated Preview VPC Service binding and separate `TERMUX_ADAPTER_TOKEN` are configured.
 
 ## Cloudflare-native migration branch
 
@@ -31,3 +31,11 @@ See [docs/PREVIEW_AUTHENTICATION_RUNBOOK.md](docs/PREVIEW_AUTHENTICATION_RUNBOOK
 - Never put secret values in source control, logs, URLs, or chat.
 - This branch is not production. Do not merge or deploy it until health, OAuth, MCP protocol, authenticated tool calls, and ChatGPT connector end-to-end tests pass.
 - Keep the existing Production deployment and rollback path available until cutover acceptance.
+
+
+## Optional Termux status backend (Preview only)
+- The Worker can expose a single read-only `server_status` tool through a Cloudflare Workers VPC Service binding named `TERMUX_STATUS`.
+- The binding is not present in `wrangler.toml` yet because the VPC Service has not been created. Until then, health reports `termuxBackend: not_configured` and the MCP tool list remains the original four cron tools.
+- When configured, the Worker sends only `tools/call server_status` to the private adapter, with `MCP-Protocol-Version: 2025-06-18` and a separate Preview-only `TERMUX_ADAPTER_TOKEN`. The adapter exposes only `server_status`; no shell, file, process or mutation tools are routed.
+- The internal token must be at least 32 characters and distinct from both OAuth secrets. It is never committed to source control or returned to ChatGPT.
+- See `docs/TERMUX_VPC_BINDING_PREVIEW.md`. No Production binding or deployment is part of this step.
