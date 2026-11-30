@@ -55,3 +55,7 @@ Do not use a fake or placeholder service ID in active `wrangler.toml`. Add the r
 - No Production binding, secrets, merge or deployment.
 - Do not modify the existing Termux MCP/Host Bridge/tunnel-client. The cloudflared process must be a separate supervised Preview tunnel.
 - Do not download/install cloudflared or create the VPC resource until the platform test plan is separately authorized.
+
+
+## Existing ChatGPT app connection
+A private `Cloudflare Cron Inspector` app already exists and its `.mcp.json` points to this Preview Worker's `/mcp` endpoint using Streamable HTTP, OAuth DCR and `offline_access`. Reuse that existing app connection; do not create a second custom MCP connection or change its endpoint. Once the VPC binding and internal token are configured, the Worker will expose `server_status` in `tools/list`. ChatGPT keeps a reviewed/frozen tool snapshot, so refresh the existing app's tool list and review the new action before use. OpenAI's current help documentation says custom MCP connection setup is web-only and plan availability varies; test the existing app on the supported web surface first, then verify whether the existing app can also be invoked from mobile.
