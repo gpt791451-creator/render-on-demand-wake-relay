@@ -1,4 +1,4 @@
-name: Cloudflare Worker migration smoke tests
+name: Cloudflare Worker migration smoke tests — OAuth hardening 1.4.1
 
 on:
   push:
