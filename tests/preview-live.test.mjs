@@ -19,8 +19,13 @@ async function waitForPreview() {
           const response = await fetch(new URL("/health", preview), {
             signal: AbortSignal.timeout(10_000)
           });
-          if (response.ok) return response;
-          lastError = new Error("Preview health returned HTTP " + response.status);
+          if (response.ok) {
+            const health = await response.clone().json();
+            if (health.version === "1.4.1" && health.oauthState === "sqlite-durable-object" && health.tokenRotation === true) return response;
+            lastError = new Error("Preview is reachable but not yet on the expected hardened version.");
+          } else {
+            lastError = new Error("Preview health returned HTTP " + response.status);
+          }
         } catch (error) {
           lastError = error;
         }
