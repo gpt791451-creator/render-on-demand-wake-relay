@@ -547,6 +547,30 @@ test("concurrent authorization-code redemption has exactly one winner", async ()
   assert.deepEqual(statuses, [200, 400]);
 });
 
+test("concurrent refresh-token reuse revokes the family and invalidates the winning access token", async () => {
+  const { worker, OAuthState } = loadWorker();
+  const { ctx } = makeContext(OAuthState);
+  const env = oauthEnv();
+  const issued = await issueAuthorizationCode(worker, env, ctx, "refresh-race-client");
+  const first = await exchangeCode(worker, env, ctx, issued);
+  assert.equal(first.status, 200);
+  const tokens = await first.json();
+  const results = await Promise.all([
+    refreshToken(worker, env, ctx, issued.clientId, tokens.refresh_token),
+    refreshToken(worker, env, ctx, issued.clientId, tokens.refresh_token)
+  ]);
+  assert.deepEqual(results.map(r => r.status).sort(), [200, 400]);
+  const winner = await Promise.all(results.map(async r => r.status === 200 ? r.json() : null));
+  const rotated = winner.find(Boolean);
+  assert.ok(rotated?.access_token);
+  const revoked = await worker.fetch(new Request(origin + "/mcp", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer " + rotated.access_token },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 111, method: "tools/call", params: { name: "ping", arguments: {} } })
+  }), env, ctx);
+  assert.equal(revoked.status, 401);
+});
+
 test("OAuth fails closed if Durable Object state is unavailable", async () => {
   const { worker, OAuthState } = loadWorker();
   const env = oauthEnv();
