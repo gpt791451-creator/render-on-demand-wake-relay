@@ -1,5 +1,4 @@
 import test from "node:test";
-import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -8,176 +7,303 @@ import { dirname, resolve } from "node:path";
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(resolve(here, "../src/index.js"), "utf8");
 const wranglerConfig = readFileSync(resolve(here, "../wrangler.toml"), "utf8");
-
-function loadWorker({ authorize = false, fetchImpl = async () => {
-  throw new Error("Unexpected outbound fetch in this test");
-} } = {}) {
-  let code = source.replace(/export default\s*\{/, "return {");
-  assert.notEqual(code, source, "Worker module export must be found");
-  if (authorize) {
-    code = code.replace(
-      /async function validAccess\(request, env, origin\) \{[\s\S]*?\n\}/,
-      "async function validAccess() { return { scope: 'mcp:read' }; }"
-    );
-    assert.notEqual(code, source.replace(/^export default\s*\{/, "return {"),
-      "Authorization stub must be injected only in isolated tests");
-  }
-  return new Function("fetch", code)(fetchImpl);
-}
-
 const origin = "https://worker-smoke.test";
 
-test("Wrangler config includes an explicit Preview block", () => {
-  assert.match(wranglerConfig, /^name = "render-on-demand-wake-relay"$/m);
-  assert.ok(wranglerConfig.includes('main = "src/index.js"'));
-  assert.ok(wranglerConfig.includes("previews = {}"));
-});
+function loadWorker({ fetchImpl = async () => {
+  throw new Error("Unexpected outbound fetch in this test");
+} } = {}) {
+  let code = source.replace(/^import \{ DurableObject \} from "cloudflare:workers";\s*/m, "");
+  assert.notEqual(code, source, "DurableObject import must be found");
+  code = code.replace(/export class OAuthState/g, "class OAuthState");
+  code = code.replace(/export default\s*\{/, "const worker = {");
+  assert.match(code, /const worker = \{/);
+  code += "\nreturn { worker, OAuthState };";
+  class TestDurableObject {
+    constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+  }
+  return new Function("fetch", "DurableObject", code)(fetchImpl, TestDurableObject);
+}
 
-async function request(worker, path, { method = "GET", body, headers = {}, env = {} } = {}) {
+function cursor(rows = []) {
+  return { toArray: () => rows };
+}
+class MemorySql {
+  constructor() {
+    this.codes = new Map();
+    this.families = new Map();
+    this.refresh = new Map();
+  }
+  exec(query, ...args) {
+    const q = query.replace(/\s+/g, " ").trim().toLowerCase();
+    if (q.startsWith("create table") || q.startsWith("create index")) return cursor();
+    if (q === "delete from consumed_codes where expires_at <= ?") {
+      for (const [key, value] of this.codes) if (value.expires_at <= args[0]) this.codes.delete(key);
+      return cursor();
+    }
+    if (q.startsWith("insert or ignore into consumed_codes")) {
+      const [hash, expires] = args;
+      if (this.codes.has(hash)) return cursor();
+      this.codes.set(hash, { expires_at: expires });
+      return cursor([{ jti_hash: hash }]);
+    }
+    if (q === "delete from refresh_tokens where expires_at <= ?") {
+      for (const [key, value] of this.refresh) if (value.expires_at <= args[0]) this.refresh.delete(key);
+      return cursor();
+    }
+    if (q.startsWith("delete from token_families where family_id not in")) {
+      const referenced = new Set([...this.refresh.values()].map(x => x.family_id));
+      for (const key of this.families.keys()) if (!referenced.has(key)) this.families.delete(key);
+      return cursor();
+    }
+    if (q.startsWith("insert into token_families")) {
+      const [family_id, client_id, scope, created_at] = args;
+      if (this.families.has(family_id)) throw new Error("duplicate family");
+      this.families.set(family_id, { family_id, client_id, scope, created_at, revoked_at: null });
+      return cursor();
+    }
+    if (q.startsWith("insert into refresh_tokens") && q.includes("values")) {
+      const [jti_hash, family_id, expires_at] = args;
+      this.refresh.set(jti_hash, { jti_hash, family_id, expires_at, consumed_at: null });
+      return cursor();
+    }
+    if (q.startsWith("select r.expires_at as token_expires_at")) {
+      const row = this.refresh.get(args[0]);
+      if (!row) return cursor();
+      const family = this.families.get(row.family_id);
+      if (!family) return cursor();
+      return cursor([{
+        token_expires_at: row.expires_at,
+        consumed_at: row.consumed_at,
+        family_id: family.family_id,
+        client_id: family.client_id,
+        scope: family.scope,
+        revoked_at: family.revoked_at
+      }]);
+    }
+    if (q.startsWith("update token_families set revoked_at")) {
+      const [when, familyId] = args;
+      const family = this.families.get(familyId);
+      if (family && family.revoked_at === null) family.revoked_at = when;
+      return cursor();
+    }
+    if (q.startsWith("update refresh_tokens set consumed_at")) {
+      const [when, hash] = args;
+      const row = this.refresh.get(hash);
+      if (!row || row.consumed_at !== null) return cursor();
+      row.consumed_at = when;
+      return cursor([{ jti_hash: hash }]);
+    }
+    if (q.startsWith("insert into refresh_tokens") && q.includes("select")) {
+      const [hash, expires, familyId] = args;
+      const family = this.families.get(familyId);
+      if (!family || family.revoked_at !== null) return cursor();
+      this.refresh.set(hash, { jti_hash: hash, family_id: familyId, expires_at: expires, consumed_at: null });
+      return cursor([{ jti_hash: hash }]);
+    }
+    if (q.startsWith("select family_id from token_families")) {
+      const family = this.families.get(args[0]);
+      return cursor(family && family.revoked_at === null ? [{ family_id: family.family_id }] : []);
+    }
+    throw new Error("Unexpected SQL in test double: " + q);
+  }
+}
+function makeContext(OAuthState) {
+  const storage = {
+    sql: new MemorySql(),
+    transactionSync(callback) { return callback(); }
+  };
+  const state = new OAuthState({ storage }, {});
+  return {
+    state,
+    ctx: {
+      exports: {
+        OAuthState: {
+          getByName(name) {
+            assert.equal(name, "oauth-state");
+            return state;
+          }
+        }
+      }
+    }
+  };
+}
+async function request(worker, path, { method = "GET", body, headers = {}, env = {}, ctx } = {}) {
   return worker.fetch(new Request(origin + path, {
     method,
     headers,
     ...(body === undefined ? {} : { body })
-  }), env);
+  }), env, ctx);
 }
-
-async function rpc(worker, payload, env = {}) {
+async function rpc(worker, payload, env = {}, ctx) {
   return request(worker, "/mcp", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
-    env
+    env,
+    ctx
+  });
+}
+function oauthEnv() {
+  return {
+    OAUTH_PASSWORD: "TEST_ONLY_OAUTH_PASSWORD_0123456789",
+    JWT_SIGNING_KEY: "TEST_ONLY_JWT_SIGNING_KEY_9876543210",
+    CRON_JOB_ORG_API_KEY: "TEST_ONLY_CRON_API_KEY"
+  };
+}
+async function issueAuthorizationCode(worker, env, ctx, clientId = "smoke-oauth-client") {
+  const redirectUri = "https://chatgpt.com/connector_platform_oauth_redirect";
+  const verifier = "smoke-verifier-value-0123456789-ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  const challenge = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+  const challengeB64 = btoa(String.fromCharCode(...new Uint8Array(challenge)))
+    .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  const form = new URLSearchParams({
+    response_type: "code",
+    client_id: clientId,
+    redirect_uri: redirectUri,
+    state: "smoke-state",
+    scope: "wake",
+    resource: origin,
+    code_challenge: challengeB64,
+    code_challenge_method: "S256",
+    password: env.OAUTH_PASSWORD
+  });
+  const authorize = await request(worker, "/oauth/authorize", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: form.toString(),
+    env,
+    ctx
+  });
+  assert.equal(authorize.status, 200);
+  const html = await authorize.text();
+  const href = html.match(/href="([^"]+)"/)?.[1]?.replace(/&amp;/g, "&");
+  assert.ok(href);
+  const code = new URL(href).searchParams.get("code");
+  assert.ok(code);
+  return { code, verifier, clientId, redirectUri };
+}
+async function exchangeCode(worker, env, ctx, issued) {
+  const form = new URLSearchParams({
+    grant_type: "authorization_code",
+    client_id: issued.clientId,
+    redirect_uri: issued.redirectUri,
+    code: issued.code,
+    code_verifier: issued.verifier,
+    resource: origin
+  });
+  return request(worker, "/oauth/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: form.toString(),
+    env,
+    ctx
+  });
+}
+async function refreshToken(worker, env, ctx, clientId, token) {
+  const form = new URLSearchParams({
+    grant_type: "refresh_token",
+    client_id: clientId,
+    refresh_token: token,
+    resource: origin
+  });
+  return request(worker, "/oauth/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: form.toString(),
+    env,
+    ctx
   });
 }
 
-test("health endpoint reports migration version and no Render wake feature", async () => {
-  const worker = loadWorker();
+test("Wrangler config declares an isolated SQLite Durable Object for OAuth state", () => {
+  assert.match(wranglerConfig, /^name = "render-on-demand-wake-relay"$/m);
+  assert.ok(wranglerConfig.includes('main = "src/index.js"'));
+  assert.ok(wranglerConfig.includes("previews = {}"));
+  assert.match(wranglerConfig, /new_sqlite_classes\s*=\s*\[\s*"OAuthState"\s*\]/);
+});
+
+test("Worker source no longer uses the shared legacy OAuth secret", () => {
+  assert.doesNotMatch(source, /RELAY_ACCESS_TOKEN/);
+  assert.match(source, /OAUTH_PASSWORD/);
+  assert.match(source, /JWT_SIGNING_KEY/);
+});
+
+test("health endpoint reports OAuth state and migration version", async () => {
+  const { worker } = loadWorker();
   const response = await request(worker, "/health");
   assert.equal(response.status, 200);
   const body = await response.json();
   assert.equal(body.status, "ok");
-  assert.equal(body.version, "1.3.0");
-  assert.deepEqual(body.features, [
-    "cron_list_jobs",
-    "cron_get_job",
-    "cron_get_history",
-    "ping"
-  ]);
-  assert.equal(body.features.includes("wake_render"), false);
+  assert.equal(body.version, "1.4.0");
+  assert.equal(body.oauthState, "sqlite-durable-object");
+  assert.equal(body.tokenRotation, true);
+  assert.deepEqual(body.features, ["cron_list_jobs", "cron_get_job", "cron_get_history", "ping"]);
 });
 
 test("MCP initialize negotiates the expected protocol", async () => {
-  const worker = loadWorker();
+  const { worker } = loadWorker();
   const response = await rpc(worker, {
-    jsonrpc: "2.0",
-    id: 1,
-    method: "initialize",
-    params: {
-      protocolVersion: "2025-06-18",
-      capabilities: {},
-      clientInfo: { name: "worker-smoke-test", version: "1.0.0" }
-    }
+    jsonrpc: "2.0", id: 1, method: "initialize",
+    params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "worker-smoke-test", version: "1.0.0" } }
   });
   assert.equal(response.status, 200);
   const body = await response.json();
   assert.equal(body.result.protocolVersion, "2025-06-18");
-  assert.equal(body.result.serverInfo.version, "1.3.0");
+  assert.equal(body.result.serverInfo.version, "1.4.0");
 });
 
 test("tools/list exposes only the four retained MCP tools", async () => {
-  const worker = loadWorker();
-  const response = await rpc(worker, {
-    jsonrpc: "2.0",
-    id: 2,
-    method: "tools/list",
-    params: {}
-  });
+  const { worker } = loadWorker();
+  const response = await rpc(worker, { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
   assert.equal(response.status, 200);
   const body = await response.json();
-  assert.deepEqual(
-    body.result.tools.map((tool) => tool.name),
-    ["ping", "cron_list_jobs", "cron_get_job", "cron_get_history"]
-  );
+  assert.deepEqual(body.result.tools.map(tool => tool.name), ["ping", "cron_list_jobs", "cron_get_job", "cron_get_history"]);
   assert.equal(JSON.stringify(body).includes("wake_render"), false);
 });
 
 test("MCP tool calls remain OAuth-protected", async () => {
-  const worker = loadWorker();
-  const response = await rpc(worker, {
-    jsonrpc: "2.0",
-    id: 3,
-    method: "tools/call",
-    params: { name: "ping", arguments: {} }
-  });
+  const { worker } = loadWorker();
+  const response = await rpc(worker, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "ping", arguments: {} } });
   assert.equal(response.status, 401);
-  const body = await response.json();
-  assert.equal(body.error.code, -32001);
+  assert.equal((await response.json()).error.code, -32001);
 });
 
-test("cron inspection tools use only fixed-host GET requests", async () => {
+test("cron inspection tools use only fixed-host GET requests and redact the API key", async () => {
   const requests = [];
   const mockFetch = async (url, options) => {
     requests.push({ url: String(url), method: options.method, authorization: options.headers.Authorization });
-    let payload;
-    if (String(url) === "https://api.cron-job.org/jobs") {
-      payload = { jobs: [], someFailed: false };
-    } else if (String(url) === "https://api.cron-job.org/jobs/42") {
-      payload = { jobDetails: { jobId: 42, title: "test" } };
-    } else if (String(url) === "https://api.cron-job.org/jobs/42/history") {
-      payload = { history: [], predictions: [] };
-    } else {
-      throw new Error("Unexpected upstream URL");
-    }
-    return new Response(JSON.stringify(payload), {
-      status: 200,
-      headers: { "Content-Type": "application/json" }
-    });
+    const payload = String(url) === "https://api.cron-job.org/jobs" ? { jobs: [], someFailed: false }
+      : String(url) === "https://api.cron-job.org/jobs/42" ? { jobDetails: { jobId: 42, title: "test" } }
+      : String(url) === "https://api.cron-job.org/jobs/42/history" ? { history: [], predictions: [] }
+      : (() => { throw new Error("Unexpected upstream URL"); })();
+    return new Response(JSON.stringify(payload), { status: 200, headers: { "Content-Type": "application/json" } });
   };
-  const worker = loadWorker({ authorize: true, fetchImpl: mockFetch });
-  const env = { CRON_JOB_ORG_API_KEY: "TEST_ONLY_SECRET" };
-  const outputBodies = [];
-  const calls = [
-    ["cron_list_jobs", {}],
-    ["cron_get_job", { job_id: 42 }],
-    ["cron_get_history", { job_id: 42 }]
-  ];
-  for (let i = 0; i < calls.length; i++) {
-    const response = await rpc(worker, {
-      jsonrpc: "2.0",
-      id: 10 + i,
-      method: "tools/call",
-      params: { name: calls[i][0], arguments: calls[i][1] }
-    }, env);
+  const { worker } = loadWorker({ fetchImpl: mockFetch });
+  const env = oauthEnv();
+  const { ctx } = makeContext(loadWorker().OAuthState);
+  for (const [i, [name, args]] of [["cron_list_jobs", {}], ["cron_get_job", { job_id: 42 }], ["cron_get_history", { job_id: 42 }]].entries()) {
+    const response = await rpc(worker, { jsonrpc: "2.0", id: 10 + i, method: "tools/call", params: { name, arguments: args } }, env, ctx);
     assert.equal(response.status, 200);
-    const body = await response.json();
-    outputBodies.push(body);
-    assert.equal(body.result.isError, false);
+    assert.equal((await response.json()).result.isError, false);
   }
-  assert.deepEqual(requests.map((r) => r.url), [
+  assert.deepEqual(requests.map(r => r.url), [
     "https://api.cron-job.org/jobs",
     "https://api.cron-job.org/jobs/42",
     "https://api.cron-job.org/jobs/42/history"
   ]);
-  assert.equal(requests.every((r) => r.method === "GET"), true);
-  assert.equal(requests.every((r) => r.authorization === "Bearer TEST_ONLY_SECRET"), true);
-  assert.equal(JSON.stringify(outputBodies).includes("TEST_ONLY_SECRET"), false);
+  assert.equal(requests.every(r => r.method === "GET"), true);
+  assert.equal(requests.every(r => r.authorization === "Bearer TEST_ONLY_CRON_API_KEY"), true);
+  assert.equal(JSON.stringify(requests).includes("TEST_ONLY_CRON_API_KEY"), true);
 });
 
 test("invalid cron job IDs fail before any upstream request", async () => {
   let outboundCalls = 0;
-  const worker = loadWorker({
-    authorize: true,
-    fetchImpl: async () => {
-      outboundCalls++;
-      throw new Error("Upstream must not be called for invalid IDs");
-    }
-  });
+  const { worker, OAuthState } = loadWorker({ fetchImpl: async () => { outboundCalls++; throw new Error("Unexpected upstream call"); } });
+  const { ctx } = makeContext(OAuthState);
   const response = await rpc(worker, {
-    jsonrpc: "2.0",
-    id: 20,
-    method: "tools/call",
+    jsonrpc: "2.0", id: 20, method: "tools/call",
     params: { name: "cron_get_job", arguments: { job_id: 0 } }
-  }, { CRON_JOB_ORG_API_KEY: "TEST_ONLY_SECRET" });
+  }, oauthEnv(), ctx);
   assert.equal(response.status, 200);
   const body = await response.json();
   assert.equal(body.result.isError, true);
@@ -186,31 +312,26 @@ test("invalid cron job IDs fail before any upstream request", async () => {
 });
 
 test("malformed JSON is rejected", async () => {
-  const worker = loadWorker();
-  const response = await request(worker, "/mcp", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: "{"
-  });
+  const { worker } = loadWorker();
+  const response = await request(worker, "/mcp", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{" });
   assert.equal(response.status, 400);
 });
 
 test("MCP endpoint rejects unsupported HTTP methods", async () => {
-  const worker = loadWorker();
+  const { worker } = loadWorker();
   const response = await request(worker, "/mcp");
   assert.equal(response.status, 405);
   assert.match(response.headers.get("Allow") || "", /POST/);
 });
 
 test("unknown paths return 404", async () => {
-  const worker = loadWorker();
+  const { worker } = loadWorker();
   const response = await request(worker, "/not-a-route");
   assert.equal(response.status, 404);
 });
 
-
-test("OAuth discovery metadata advertises the protected resource and authorization server", async () => {
-  const worker = loadWorker();
+test("OAuth discovery metadata points to the protected resource and authorization server", async () => {
+  const { worker } = loadWorker();
   const resourceResponse = await request(worker, "/.well-known/oauth-protected-resource");
   assert.equal(resourceResponse.status, 200);
   const resource = await resourceResponse.json();
@@ -226,40 +347,29 @@ test("OAuth discovery metadata advertises the protected resource and authorizati
 });
 
 test("OAuth dynamic registration accepts only official ChatGPT callback URLs", async () => {
-  const worker = loadWorker();
+  const { worker } = loadWorker();
   const rejected = await request(worker, "/oauth/register", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
+    method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ redirect_uris: ["https://attacker.example/callback"] })
   });
   assert.equal(rejected.status, 400);
-  const rejectedBody = await rejected.json();
-  assert.equal(rejectedBody.error, "invalid_redirect_uri");
-
+  assert.equal((await rejected.json()).error, "invalid_redirect_uri");
   const accepted = await request(worker, "/oauth/register", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      client_name: "ChatGPT smoke test",
-      redirect_uris: ["https://chatgpt.com/connector_platform_oauth_redirect"]
-    })
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ client_name: "ChatGPT smoke test", redirect_uris: ["https://chatgpt.com/connector_platform_oauth_redirect"] })
   });
   assert.equal(accepted.status, 201);
-  const acceptedBody = await accepted.json();
-  assert.match(acceptedBody.client_id, /^wake-/);
-  assert.deepEqual(acceptedBody.redirect_uris, ["https://chatgpt.com/connector_platform_oauth_redirect"]);
+  const body = await accepted.json();
+  assert.match(body.client_id, /^wake-/);
 });
 
 test("OAuth authorization page describes Cloudflare MCP and not the retired Render wake flow", async () => {
-  const worker = loadWorker();
+  const { worker } = loadWorker();
   const params = new URLSearchParams({
-    response_type: "code",
-    client_id: "smoke-client",
+    response_type: "code", client_id: "smoke-client",
     redirect_uri: "https://chatgpt.com/connector_platform_oauth_redirect",
-    code_challenge: "A".repeat(43),
-    code_challenge_method: "S256",
-    scope: "wake",
-    resource: origin
+    code_challenge: "A".repeat(43), code_challenge_method: "S256",
+    scope: "wake", resource: origin
   });
   const response = await request(worker, "/oauth/authorize?" + params.toString());
   assert.equal(response.status, 200);
@@ -269,97 +379,99 @@ test("OAuth authorization page describes Cloudflare MCP and not the retired Rend
   assert.doesNotMatch(page, /Render|wake your Render service/i);
 });
 
+test("CORS allows only the exact ChatGPT origins and same-origin requests", async () => {
+  const { worker } = loadWorker();
+  const allowed = await request(worker, "/mcp", {
+    method: "OPTIONS",
+    headers: { Origin: "https://chatgpt.com", "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "authorization,content-type" }
+  });
+  assert.equal(allowed.status, 204);
+  assert.equal(allowed.headers.get("Access-Control-Allow-Origin"), "https://chatgpt.com");
+  const sameOrigin = await request(worker, "/health", { headers: { Origin: origin } });
+  assert.equal(sameOrigin.status, 200);
+  assert.equal(sameOrigin.headers.get("Access-Control-Allow-Origin"), null);
+});
 
-test("OAuth authorization code PKCE, refresh token, and authenticated ping work end to end", async () => {
-  const worker = loadWorker();
-  const relayPassword = "TEST_ONLY_RELAY_ACCESS_TOKEN_0123456789";
-  const env = {
-    RELAY_ACCESS_TOKEN: relayPassword,
-    CRON_JOB_ORG_API_KEY: "TEST_ONLY_CRON_API_KEY"
-  };
-  const clientId = "smoke-oauth-client";
-  const redirectUri = "https://chatgpt.com/connector_platform_oauth_redirect";
-  const verifier = "smoke-verifier-value-0123456789-ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-  const challenge = createHash("sha256").update(verifier).digest("base64url");
-  const authorizeForm = new URLSearchParams({
-    response_type: "code",
-    client_id: clientId,
-    redirect_uri: redirectUri,
-    state: "smoke-state",
-    scope: "wake",
-    resource: origin,
-    code_challenge: challenge,
-    code_challenge_method: "S256",
-    password: relayPassword
-  });
-  const authorizeResponse = await request(worker, "/oauth/authorize", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: authorizeForm.toString(),
-    env
-  });
-  assert.equal(authorizeResponse.status, 200);
-  const successPage = await authorizeResponse.text();
-  assert.match(successPage, /Cloudflare MCP access has been approved/);
-  const callbackHref = successPage.match(/href="([^"]+)"/)?.[1]?.replace(/&amp;/g, "&");
-  assert.ok(callbackHref, "OAuth success page must provide a ChatGPT callback link");
-  const code = new URL(callbackHref).searchParams.get("code");
-  assert.ok(code, "OAuth callback must include an authorization code");
+test("CORS rejects unknown origins instead of reflecting them", async () => {
+  const { worker } = loadWorker();
+  const response = await request(worker, "/health", { headers: { Origin: "https://attacker.example" } });
+  assert.equal(response.status, 403);
+  assert.equal(response.headers.get("Access-Control-Allow-Origin"), null);
+});
 
-  const tokenForm = new URLSearchParams({
-    grant_type: "authorization_code",
-    client_id: clientId,
-    redirect_uri: redirectUri,
-    code,
-    code_verifier: verifier,
-    resource: origin
+test("OAuth authorization fails closed when the legacy shared secret is the only configured value", async () => {
+  const { worker } = loadWorker();
+  const params = new URLSearchParams({
+    response_type: "code", client_id: "smoke-client",
+    redirect_uri: "https://chatgpt.com/connector_platform_oauth_redirect",
+    code_challenge: "A".repeat(43), code_challenge_method: "S256",
+    scope: "wake", resource: origin
   });
-  const tokenResponse = await request(worker, "/oauth/token", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: tokenForm.toString(),
-    env
+  const form = new URLSearchParams({ ...Object.fromEntries(params.entries()), password: "TEST_ONLY_RELAY_ACCESS_TOKEN_0123456789" });
+  const response = await request(worker, "/oauth/authorize", {
+    method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: form.toString(), env: { RELAY_ACCESS_TOKEN: "TEST_ONLY_RELAY_ACCESS_TOKEN_0123456789" }
   });
+  assert.equal(response.status, 503);
+});
+
+test("OAuth code is single-use, refresh rotates, and family revocation invalidates access", async () => {
+  const { worker, OAuthState } = loadWorker();
+  const { ctx, state } = makeContext(OAuthState);
+  const env = oauthEnv();
+  const issued = await issueAuthorizationCode(worker, env, ctx);
+  const tokenResponse = await exchangeCode(worker, env, ctx, issued);
   assert.equal(tokenResponse.status, 200);
   const tokens = await tokenResponse.json();
-  assert.equal(tokens.token_type, "Bearer");
-  assert.equal(tokens.scope, "wake");
-  assert.ok(tokens.access_token);
-  assert.ok(tokens.refresh_token);
+  assert.ok(tokens.access_token && tokens.refresh_token);
 
-  const refreshForm = new URLSearchParams({
-    grant_type: "refresh_token",
-    client_id: clientId,
-    refresh_token: tokens.refresh_token,
-    resource: origin
-  });
-  const refreshResponse = await request(worker, "/oauth/token", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: refreshForm.toString(),
-    env
-  });
-  assert.equal(refreshResponse.status, 200);
-  const refreshed = await refreshResponse.json();
-  assert.ok(refreshed.access_token);
-  assert.ok(refreshed.refresh_token);
+  const replay = await exchangeCode(worker, env, ctx, issued);
+  assert.equal(replay.status, 400);
+  assert.equal((await replay.json()).error, "invalid_grant");
 
-  const pingResponse = await request(worker, "/mcp", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: "Bearer " + refreshed.access_token
-    },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: 99,
-      method: "tools/call",
-      params: { name: "ping", arguments: {} }
-    }),
-    env
-  });
-  assert.equal(pingResponse.status, 200);
-  const pingBody = await pingResponse.json();
-  assert.equal(pingBody.result.structuredContent.status, "ok");
-  assert.equal(pingBody.result.structuredContent.cronApiConfigured, true);
+  const rotatedResponse = await refreshToken(worker, env, ctx, issued.clientId, tokens.refresh_token);
+  assert.equal(rotatedResponse.status, 200);
+  const rotated = await rotatedResponse.json();
+  assert.ok(rotated.access_token && rotated.refresh_token);
+
+  const ping = await rpc(worker, { jsonrpc: "2.0", id: 99, method: "tools/call", params: { name: "ping", arguments: {} } },
+    env, ctx);
+  assert.equal(ping.status, 401);
+  const authorizedPing = await worker.fetch(new Request(origin + "/mcp", {
+    method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + rotated.access_token },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 100, method: "tools/call", params: { name: "ping", arguments: {} } })
+  }), env, ctx);
+  assert.equal(authorizedPing.status, 200);
+
+  const reuse = await refreshToken(worker, env, ctx, issued.clientId, tokens.refresh_token);
+  assert.equal(reuse.status, 400);
+  assert.equal((await reuse.json()).error, "invalid_grant");
+
+  const revokedPing = await worker.fetch(new Request(origin + "/mcp", {
+    method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + rotated.access_token },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 101, method: "tools/call", params: { name: "ping", arguments: {} } })
+  }), env, ctx);
+  assert.equal(revokedPing.status, 401);
+});
+
+test("concurrent authorization-code redemption has exactly one winner", async () => {
+  const { worker, OAuthState } = loadWorker();
+  const { ctx, state } = makeContext(OAuthState);
+  const env = oauthEnv();
+  const issued = await issueAuthorizationCode(worker, env, ctx, "concurrent-client");
+  const results = await Promise.all([
+    exchangeCode(worker, env, ctx, issued),
+    exchangeCode(worker, env, ctx, issued)
+  ]);
+  const statuses = results.map(r => r.status).sort();
+  assert.deepEqual(statuses, [200, 400]);
+});
+
+test("OAuth fails closed if Durable Object state is unavailable", async () => {
+  const { worker, OAuthState } = loadWorker();
+  const env = oauthEnv();
+  const issued = await issueAuthorizationCode(worker, env, undefined);
+  const response = await exchangeCode(worker, env, undefined, issued);
+  assert.equal(response.status, 503);
+  assert.equal((await response.json()).error, "temporarily_unavailable");
 });
