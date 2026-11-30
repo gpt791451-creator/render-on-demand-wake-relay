@@ -227,7 +227,7 @@ The Preview config sets `OAUTH_STATE_PROBE=true` under `[previews.vars]` only. T
 
 - Preview runtime reports version `1.4.1`.
 - Preview-only `OAUTH_STATE_PROBE=true` causes `/health` to perform a read-only call to the SQLite Durable Object. Live health returned `oauthState=ready`; this proves the Preview-local namespace was provisioned, the DO class instantiated, and the schema initialization/query succeeded.
-- GitHub Actions run #79 (`46459740247`) passed 24/24 isolated Worker tests and 5/5 live Preview tests (29/29 total).
+- GitHub Actions run #81 (`46459905007`) passed 25/25 isolated Worker tests and 5/5 live Preview tests (30/30 total), including concurrent refresh-token replay and family revocation.
 - Live Preview checks passed: health, OAuth protected-resource metadata, authorization-server metadata, MCP initialize, tools/list with the four expected read-only tools, unauthenticated tools/call rejected with 401, exact ChatGPT CORS origin accepted, unknown origin rejected.
 - Authenticated OAuth/PKCE and refresh were not run live because separate Preview-only `OAUTH_PASSWORD` and `JWT_SIGNING_KEY` still need to be configured privately. No Production secrets were accessed.
 - PR #1 remains OPEN and NOT MERGED. Production `main`, Production secrets, Render service, and cron-job.org jobs remain untouched.
