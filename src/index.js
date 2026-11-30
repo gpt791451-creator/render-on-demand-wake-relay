@@ -1,3 +1,5 @@
+import { DurableObject } from "cloudflare:workers";
+
 const PROTOCOL_VERSION = "2025-06-18";
 const MCP_PATH = "/mcp";
 const SCOPE = "wake";
@@ -21,7 +23,7 @@ function encodeJson(value) {
   return b64url(new TextEncoder().encode(JSON.stringify(value)));
 }
 async function hmacKey(env) {
-  const secret = (env.RELAY_ACCESS_TOKEN || "").trim();
+  const secret = (env.JWT_SIGNING_KEY || "").trim();
   if (secret.length < 32) throw new Error("OAuth signing secret is not configured.");
   return crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
 }
@@ -52,8 +54,17 @@ function randomId(bytes = 24) {
   crypto.getRandomValues(value);
   return b64url(value);
 }
-function corsHeaders(request) {
-  const origin = request.headers.get("Origin") || "*";
+const CORS_ALLOWED_ORIGINS = new Set([
+  "https://chatgpt.com",
+  "https://chat.openai.com"
+]);
+function isAllowedOrigin(request, workerOrigin) {
+  const origin = request.headers.get("Origin");
+  return !origin || origin === workerOrigin || CORS_ALLOWED_ORIGINS.has(origin);
+}
+function corsHeaders(request, workerOrigin) {
+  const origin = request.headers.get("Origin");
+  if (!origin || origin === workerOrigin || !CORS_ALLOWED_ORIGINS.has(origin)) return {};
   return {
     "Access-Control-Allow-Origin": origin,
     "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
@@ -62,6 +73,134 @@ function corsHeaders(request) {
     "Vary": "Origin"
   };
 }
+
+export class OAuthState extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.ctx = ctx;
+    this.sql = ctx.storage.sql;
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS consumed_codes (
+        jti_hash TEXT PRIMARY KEY,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS token_families (
+        family_id TEXT PRIMARY KEY,
+        client_id TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        revoked_at INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS refresh_tokens (
+        jti_hash TEXT PRIMARY KEY,
+        family_id TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        consumed_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS refresh_tokens_family_idx
+        ON refresh_tokens(family_id);
+    `);
+  }
+
+  consumeCode(jtiHash, expiresAt, now) {
+    return this.ctx.storage.transactionSync(() => {
+      this.sql.exec("DELETE FROM consumed_codes WHERE expires_at <= ?", now);
+      const inserted = this.sql.exec(
+        "INSERT OR IGNORE INTO consumed_codes (jti_hash, expires_at) VALUES (?, ?) RETURNING jti_hash",
+        jtiHash,
+        expiresAt
+      ).toArray();
+      return inserted.length === 1;
+    });
+  }
+
+  createFamily(familyId, clientId, scope, refreshJtiHash, refreshExpiresAt, now) {
+    return this.ctx.storage.transactionSync(() => {
+      this.sql.exec("DELETE FROM refresh_tokens WHERE expires_at <= ?", now);
+      this.sql.exec(
+        "DELETE FROM token_families WHERE family_id NOT IN (SELECT DISTINCT family_id FROM refresh_tokens)"
+      );
+      this.sql.exec(
+        "INSERT INTO token_families (family_id, client_id, scope, created_at, revoked_at) VALUES (?, ?, ?, ?, NULL)",
+        familyId,
+        clientId,
+        scope,
+        now
+      );
+      this.sql.exec(
+        "INSERT INTO refresh_tokens (jti_hash, family_id, expires_at, consumed_at) VALUES (?, ?, ?, NULL)",
+        refreshJtiHash,
+        familyId,
+        refreshExpiresAt
+      );
+      return true;
+    });
+  }
+
+  rotateRefresh(oldJtiHash, newJtiHash, newExpiresAt, now) {
+    return this.ctx.storage.transactionSync(() => {
+      const rows = this.sql.exec(
+        `SELECT r.expires_at AS token_expires_at, r.consumed_at,
+                f.family_id, f.client_id, f.scope, f.revoked_at
+           FROM refresh_tokens r
+           JOIN token_families f ON f.family_id = r.family_id
+          WHERE r.jti_hash = ?`,
+        oldJtiHash
+      ).toArray();
+      if (rows.length !== 1) return { status: "invalid" };
+      const row = rows[0];
+      if (row.token_expires_at <= now) return { status: "expired" };
+      if (row.revoked_at !== null) return { status: "revoked" };
+      if (row.consumed_at !== null) {
+        this.sql.exec(
+          "UPDATE token_families SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL",
+          now,
+          row.family_id
+        );
+        return { status: "reuse" };
+      }
+      const consumed = this.sql.exec(
+        "UPDATE refresh_tokens SET consumed_at = ? WHERE jti_hash = ? AND consumed_at IS NULL RETURNING jti_hash",
+        now,
+        oldJtiHash
+      ).toArray();
+      if (consumed.length !== 1) {
+        this.sql.exec(
+          "UPDATE token_families SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL",
+          now,
+          row.family_id
+        );
+        return { status: "reuse" };
+      }
+      const inserted = this.sql.exec(
+        `INSERT INTO refresh_tokens (jti_hash, family_id, expires_at, consumed_at)
+         SELECT ?, family_id, ?, NULL FROM token_families
+          WHERE family_id = ? AND revoked_at IS NULL
+         RETURNING jti_hash`,
+        newJtiHash,
+        newExpiresAt,
+        row.family_id
+      ).toArray();
+      if (inserted.length !== 1) throw new Error("REFRESH_FAMILY_REVOKED");
+      return {
+        status: "rotated",
+        familyId: row.family_id,
+        clientId: row.client_id,
+        scope: row.scope
+      };
+    });
+  }
+
+  isFamilyActive(familyId) {
+    if (typeof familyId !== "string" || !familyId) return false;
+    const rows = this.sql.exec(
+      "SELECT family_id FROM token_families WHERE family_id = ? AND revoked_at IS NULL",
+      familyId
+    ).toArray();
+    return rows.length === 1;
+  }
+}
+
 function htmlEscape(value) {
   return String(value).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 }
@@ -171,17 +310,23 @@ async function handleAuthorize(request, env, url) {
   const p = authorizeParams(new URLSearchParams(Object.fromEntries([...form.entries()].filter(([k]) => k !== "password"))), url.origin);
   if (!validAuthorize(p, url.origin)) return oauthError("invalid_request", "The authorization request is invalid.");
   const supplied = String(form.get("password") || "");
-  const expected = (env.RELAY_ACCESS_TOKEN || "").trim();
-  if (expected.length < 32 || supplied.length !== expected.length || !constantTimeEqual(supplied, expected)) {
-    return loginPage(p, "Incorrect relay access password.");
+  const expected = (env.OAUTH_PASSWORD || "").trim();
+  if (expected.length < 32) return oauthError("server_error", "Preview OAuth password is not configured.", 503);
+  if (supplied.length !== expected.length || !constantTimeEqual(supplied, expected)) {
+    return loginPage(p, "Incorrect Cloudflare MCP access password.");
   }
   const now = Math.floor(Date.now() / 1000);
-  const code = await signToken({
-    typ: "code", iss: url.origin, aud: url.origin, sub: p.client_id,
-    redirect_uri: p.redirect_uri, challenge: p.code_challenge,
-    scope: p.scope, resource: p.resource, state: p.state,
-    iat: now, exp: now + 300, jti: randomId(12)
-  }, env);
+  let code;
+  try {
+    code = await signToken({
+      typ: "code", iss: url.origin, aud: url.origin, sub: p.client_id,
+      redirect_uri: p.redirect_uri, challenge: p.code_challenge,
+      scope: p.scope, resource: p.resource, state: p.state,
+      iat: now, exp: now + 300, jti: randomId(12)
+    }, env);
+  } catch {
+    return oauthError("server_error", "OAuth signing key is not configured.", 503);
+  }
   const redirect = new URL(p.redirect_uri);
   redirect.searchParams.set("code", code);
   if (p.state) redirect.searchParams.set("state", p.state);
@@ -208,40 +353,122 @@ function constantTimeEqual(a, b) {
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return diff === 0;
 }
-async function handleToken(request, env, url) {
+async function sha256Id(value) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return b64url(new Uint8Array(digest));
+}
+function oauthStateStub(ctx) {
+  const exported = ctx?.exports?.OAuthState;
+  if (!exported || typeof exported.getByName !== "function") throw new Error("OAUTH_STATE_UNAVAILABLE");
+  return exported.getByName("oauth-state");
+}
+async function handleToken(request, env, url, ctx) {
   if (request.method !== "POST") return new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } });
   const contentType = request.headers.get("Content-Type") || "";
-  if (!contentType.includes("application/x-www-form-urlencoded")) return oauthError("invalid_request", "Expected form-encoded token request.");
+  if (!contentType.toLowerCase().includes("application/x-www-form-urlencoded")) return oauthError("invalid_request", "Expected form-encoded token request.");
+  const declaredLength = Number(request.headers.get("Content-Length") || 0);
+  if (declaredLength > 16_384) return oauthError("invalid_request", "Token request is too large.", 413);
   const form = new URLSearchParams(await request.text());
   const grant = form.get("grant_type");
   const resource = form.get("resource") || "";
   if (!validResource(resource, url.origin)) return oauthError("invalid_target", "The resource parameter does not match this MCP server.");
   const clientId = form.get("client_id") || "";
   const now = Math.floor(Date.now() / 1000);
+  try {
+    await hmacKey(env);
+  } catch {
+    return oauthError("server_error", "OAuth signing key is not configured.", 503);
+  }
+  let state;
+  try {
+    state = oauthStateStub(ctx);
+  } catch {
+    return oauthError("temporarily_unavailable", "OAuth state storage is not available.", 503);
+  }
   if (grant === "authorization_code") {
     const code = await verifyToken(form.get("code") || "", env);
     const verifier = form.get("code_verifier") || "";
     if (!code || code.typ !== "code" || code.iss !== url.origin || code.aud !== url.origin ||
         code.sub !== clientId || code.redirect_uri !== form.get("redirect_uri") ||
-        code.resource !== resource || !/^[A-Za-z0-9._~-]{43,128}$/.test(verifier)) {
+        code.resource !== resource || typeof code.jti !== "string" ||
+        !/^[A-Za-z0-9._~-]{43,128}$/.test(verifier)) {
       return oauthError("invalid_grant", "The authorization code or PKCE verifier is invalid.");
     }
     const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
     if (b64url(new Uint8Array(digest)) !== code.challenge) return oauthError("invalid_grant", "PKCE verification failed.");
-    const access = await signToken({ typ: "access", iss: url.origin, aud: url.origin, sub: clientId, scope: code.scope, iat: now, exp: now + ACCESS_TTL, jti: randomId(12) }, env);
-    const refresh = await signToken({ typ: "refresh", iss: url.origin, aud: url.origin, sub: clientId, scope: code.scope, iat: now, exp: now + REFRESH_TTL, jti: randomId(16) }, env);
-    return json({ access_token: access, token_type: "Bearer", expires_in: ACCESS_TTL, refresh_token: refresh, scope: code.scope });
+    const familyId = randomId(18);
+    const refreshJti = randomId(16);
+    const refreshJtiHash = await sha256Id(refreshJti);
+    let accessToken;
+    let refreshToken;
+    try {
+      accessToken = await signToken({
+        typ: "access", iss: url.origin, aud: url.origin, sub: clientId,
+        scope: code.scope, family_id: familyId, iat: now,
+        exp: now + ACCESS_TTL, jti: randomId(12)
+      }, env);
+      refreshToken = await signToken({
+        typ: "refresh", iss: url.origin, aud: url.origin, sub: clientId,
+        scope: code.scope, family_id: familyId, iat: now,
+        exp: now + REFRESH_TTL, jti: refreshJti
+      }, env);
+      const consumed = await state.consumeCode(await sha256Id(code.jti), code.exp, now);
+      if (!consumed) return oauthError("invalid_grant", "The authorization code has already been redeemed.");
+      await state.createFamily(familyId, clientId, code.scope, refreshJtiHash, now + REFRESH_TTL, now);
+    } catch {
+      return oauthError("temporarily_unavailable", "OAuth state could not be committed. Reauthorize and try again.", 503);
+    }
+    return json({ access_token: accessToken, token_type: "Bearer", expires_in: ACCESS_TTL, refresh_token: refreshToken, scope: code.scope });
   }
   if (grant === "refresh_token") {
     const old = await verifyToken(form.get("refresh_token") || "", env);
-    if (!old || old.typ !== "refresh" || old.iss !== url.origin || old.aud !== url.origin || old.sub !== clientId) {
+    if (!old || old.typ !== "refresh" || old.iss !== url.origin || old.aud !== url.origin ||
+        old.sub !== clientId || typeof old.jti !== "string" || typeof old.family_id !== "string") {
       return oauthError("invalid_grant", "The refresh token is invalid or expired.");
     }
-    const access = await signToken({ typ: "access", iss: url.origin, aud: url.origin, sub: clientId, scope: old.scope, iat: now, exp: now + ACCESS_TTL, jti: randomId(12) }, env);
-    const refresh = await signToken({ typ: "refresh", iss: url.origin, aud: url.origin, sub: clientId, scope: old.scope, iat: now, exp: now + REFRESH_TTL, jti: randomId(16) }, env);
-    return json({ access_token: access, token_type: "Bearer", expires_in: ACCESS_TTL, refresh_token: refresh, scope: old.scope });
+    const refreshJti = randomId(16);
+    const refreshJtiHash = await sha256Id(refreshJti);
+    let accessToken;
+    let refreshToken;
+    try {
+      accessToken = await signToken({
+        typ: "access", iss: url.origin, aud: url.origin, sub: clientId,
+        scope: old.scope, family_id: old.family_id, iat: now,
+        exp: now + ACCESS_TTL, jti: randomId(12)
+      }, env);
+      refreshToken = await signToken({
+        typ: "refresh", iss: url.origin, aud: url.origin, sub: clientId,
+        scope: old.scope, family_id: old.family_id, iat: now,
+        exp: now + REFRESH_TTL, jti: refreshJti
+      }, env);
+      const result = await state.rotateRefresh(
+        await sha256Id(old.jti),
+        refreshJtiHash,
+        now + REFRESH_TTL,
+        now
+      );
+      if (result.status !== "rotated" || result.clientId !== clientId || result.familyId !== old.family_id) {
+        return oauthError("invalid_grant", "The refresh token is invalid, expired, or has already been used.");
+      }
+    } catch {
+      return oauthError("temporarily_unavailable", "Refresh rotation could not be committed. Reauthorize and try again.", 503);
+    }
+    return json({ access_token: accessToken, token_type: "Bearer", expires_in: ACCESS_TTL, refresh_token: refreshToken, scope: old.scope });
   }
   return oauthError("unsupported_grant_type", "Only authorization_code and refresh_token are supported.");
+}
+async function validAccess(request, env, origin, ctx) {
+  const header = request.headers.get("Authorization") || "";
+  if (!header.startsWith("Bearer ")) return null;
+  const token = await verifyToken(header.slice(7), env);
+  if (!token || token.typ !== "access" || token.iss !== origin || token.aud !== origin ||
+      !token.scope?.split(/\\s+/).includes(SCOPE) || typeof token.family_id !== "string") return null;
+  try {
+    const state = oauthStateStub(ctx);
+    return await state.isFamilyActive(token.family_id) ? token : null;
+  } catch {
+    return null;
+  }
 }
 async function validAccess(request, env, origin) {
   const header = request.headers.get("Authorization") || "";
@@ -332,7 +559,7 @@ async function callCronTool(name, args, env) {
   throw new Error("UNKNOWN_TOOL");
 }
 
-async function handleRpc(request, env, url) {
+async function handleRpc(request, env, url, ctx) {
   let body;
   try { body = await request.json(); } catch { return new Response("Invalid JSON", { status: 400 }); }
   if (!body || body.jsonrpc !== "2.0" || typeof body.method !== "string") return json({ jsonrpc: "2.0", id: body?.id ?? null, error: { code: -32600, message: "Invalid JSON-RPC request" } });
@@ -351,7 +578,7 @@ async function handleRpc(request, env, url) {
     return json({ jsonrpc: "2.0", id, result: { tools: cronTools() }});
   }
   if (body.method === "tools/call") {
-    const auth = await validAccess(request, env, url.origin);
+    const auth = await validAccess(request, env, url.origin, ctx);
     if (!auth) {
       const metadata = url.origin + "/.well-known/oauth-protected-resource";
       return new Response(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32001, message: "OAuth authorization is required." } }), {
@@ -379,20 +606,21 @@ async function handleRpc(request, env, url) {
   return json({ jsonrpc: "2.0", id: id ?? null, error: { code: -32601, message: "Method not found" } });
 }
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
-    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders(request) });
-    if (url.pathname === "/health" && request.method === "GET") return json({ status: "ok", service: "render-on-demand-wake-relay", version: "1.3.0", features: ["cron_list_jobs", "cron_get_job", "cron_get_history", "ping"] }, 200, corsHeaders(request));
-    if (url.pathname === "/.well-known/oauth-protected-resource" && request.method === "GET") return json(resourceMetadata(url.origin), 200, corsHeaders(request));
-    if (url.pathname === "/.well-known/oauth-authorization-server" && request.method === "GET") return json(oauthMetadata(url.origin), 200, corsHeaders(request));
+    if (!isAllowedOrigin(request, url.origin)) return new Response("Origin not allowed", { status: 403, headers: { "Cache-Control": "no-store", "Vary": "Origin" } });
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders(request, url.origin) });
+    if (url.pathname === "/health" && request.method === "GET") return json({ status: "ok", service: "render-on-demand-wake-relay", version: "1.4.0", features: ["cron_list_jobs", "cron_get_job", "cron_get_history", "ping"], oauthState: "sqlite-durable-object", tokenRotation: true }, 200, corsHeaders(request, url.origin));
+    if (url.pathname === "/.well-known/oauth-protected-resource" && request.method === "GET") return json(resourceMetadata(url.origin), 200, corsHeaders(request, url.origin));
+    if (url.pathname === "/.well-known/oauth-authorization-server" && request.method === "GET") return json(oauthMetadata(url.origin), 200, corsHeaders(request, url.origin));
     if (url.pathname === "/oauth/register") return request.method === "POST" ? handleRegister(request) : new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } });
     if (url.pathname === "/oauth/authorize") return handleAuthorize(request, env, url);
-    if (url.pathname === "/oauth/token") return handleToken(request, env, url);
+    if (url.pathname === "/oauth/token") return handleToken(request, env, url, ctx);
     if (url.pathname !== MCP_PATH) return new Response("Not found", { status: 404 });
     if (request.method !== "POST") return new Response("Streamable HTTP MCP endpoint accepts POST requests.", { status: 405, headers: { Allow: "POST, OPTIONS" } });
-    const response = await handleRpc(request, env, url);
+    const response = await handleRpc(request, env, url, ctx);
     const headers = new Headers(response.headers);
-    for (const [key, value] of Object.entries(corsHeaders(request))) headers.set(key, value);
+    for (const [key, value] of Object.entries(corsHeaders(request, url.origin))) headers.set(key, value);
     headers.set("MCP-Protocol-Version", PROTOCOL_VERSION);
     headers.set("Cache-Control", "no-store");
     return new Response(response.body, { status: response.status, headers });
