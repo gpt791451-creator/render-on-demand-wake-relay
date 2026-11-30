@@ -562,7 +562,7 @@ async function handleRpc(request, env, url, ctx) {
     return json({ jsonrpc: "2.0", id, result: {
       protocolVersion: PROTOCOL_VERSION,
       capabilities: { tools: {} },
-      serverInfo: { name: "cloudflare-cron-job-org-mcp", version: "1.3.0" },
+      serverInfo: { name: "cloudflare-cron-job-org-mcp", version: "1.4.0" },
       instructions: "This Cloudflare-hosted MCP server provides read-only access to cron-job.org jobs and execution history. Use ping to check configuration, cron_list_jobs to list jobs, cron_get_job for job details, and cron_get_history for execution history. It does not create, update, enable, disable, delete, or manually trigger jobs. The Worker has no Render dependency and no scheduled keep-alive task."
     }});
   }
