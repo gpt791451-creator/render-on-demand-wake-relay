@@ -231,3 +231,17 @@ The Preview config sets `OAUTH_STATE_PROBE=true` under `[previews.vars]` only. T
 - Live Preview checks passed: health, OAuth protected-resource metadata, authorization-server metadata, MCP initialize, tools/list with the four expected read-only tools, unauthenticated tools/call rejected with 401, exact ChatGPT CORS origin accepted, unknown origin rejected.
 - Authenticated OAuth/PKCE and refresh were not run live because separate Preview-only `OAUTH_PASSWORD` and `JWT_SIGNING_KEY` still need to be configured privately. No Production secrets were accessed.
 - PR #1 remains OPEN and NOT MERGED. Production `main`, Production secrets, Render service, and cron-job.org jobs remain untouched.
+
+
+## Optional Termux status backend via Workers VPC — Preview only
+The Worker branch now contains an optional, fail-closed route for a single read-only `server_status` tool. It is hidden unless both the `TERMUX_STATUS` VPC Service binding and a separate `TERMUX_ADAPTER_TOKEN` secret are present. The current `wrangler.toml` intentionally has no VPC binding because the VPC Service and tunnel have not yet been created.
+
+The Worker calls the binding using an absolute URL and forwards only:
+- JSON-RPC `tools/call` for `server_status` with empty arguments
+- `MCP-Protocol-Version: 2025-06-18`
+- `Authorization: Bearer <TERMUX_ADAPTER_TOKEN>`
+- JSON and Streamable HTTP Accept headers
+
+The Worker validates the response ID, JSON-RPC envelope, exact content schema and strict timestamp format, then returns only `{status, service, timestamp}`. It never exposes raw backend output or internal errors. OAuth remains required for tool calls. The adapter uses a separate internal backend protocol `2025-03-26` and translates initialize to the Worker's `2025-06-18`.
+
+The binding snippet and service target are documented in `docs/TERMUX_VPC_BINDING_PREVIEW.md`. Do not add a placeholder service ID to `wrangler.toml`; bind only after a real Preview VPC Service has been created and tested. No Production secrets, binding, merge or deploy.
