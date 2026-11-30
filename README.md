@@ -25,8 +25,9 @@ See [docs/PREVIEW_AUTHENTICATION_RUNBOOK.md](docs/PREVIEW_AUTHENTICATION_RUNBOOK
 
 ## Secrets and deployment safety
 
-- Production `RELAY_ACCESS_TOKEN` remains a Cloudflare Worker secret and is not copied to Preview.
-- Production `CRON_JOB_ORG_API_KEY` remains untouched until the live cron-job.org inventory is reviewed and the external dependency is explicitly retired.
+- This migration branch uses two separate Preview secrets: `OAUTH_PASSWORD` for the authorization page and `JWT_SIGNING_KEY` for token signatures. It does not read `RELAY_ACCESS_TOKEN`.
+- Production `RELAY_ACCESS_TOKEN` and `CRON_JOB_ORG_API_KEY` on `main` remain untouched until the migration and live account inventory are accepted.
+- Preview OAuth replay protection and refresh-family revocation use a SQLite-backed Durable Object isolated per Preview. Workers Free limits apply; do not upgrade or enable paid billing.
 - Never put secret values in source control, logs, URLs, or chat.
 - This branch is not production. Do not merge or deploy it until health, OAuth, MCP protocol, authenticated tool calls, and ChatGPT connector end-to-end tests pass.
 - Keep the existing Production deployment and rollback path available until cutover acceptance.
