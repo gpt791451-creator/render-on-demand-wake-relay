@@ -564,7 +564,7 @@ test("OAuth authorization page describes Cloudflare MCP and not the retired Rend
   assert.equal(response.status, 200);
   const page = await response.text();
   assert.match(page, /Authorize Cloudflare MCP/);
-  assert.match(page, /read-only cron-job\.org tools/);
+  assert.match(page, /read-only tools enabled on this Worker/);
   assert.doesNotMatch(page, /Render|wake your Render service/i);
 });
 
