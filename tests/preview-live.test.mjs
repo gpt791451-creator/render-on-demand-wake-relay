@@ -50,7 +50,7 @@ test("live Preview health is reachable and reports the expected migration versio
   assert.equal(response.status, 200);
   const health = await response.json();
   assert.equal(health.status, "ok");
-  assert.equal(health.version, "1.4.0");
+  assert.equal(health.version, "1.4.1");
   assert.equal(health.oauthState, "sqlite-durable-object");
   assert.equal(health.tokenRotation, true);
   assert.deepEqual(health.features, [
@@ -91,7 +91,7 @@ test("live Preview MCP initialize and tools/list expose the expected four tools"
   assert.equal(initialized.status, 200);
   const initBody = await initialized.json();
   assert.equal(initBody.result.protocolVersion, "2025-06-18");
-  assert.equal(initBody.result.serverInfo.version, "1.4.0");
+  assert.equal(initBody.result.serverInfo.version, "1.4.1");
 
   const listed = await rpc({
     jsonrpc: "2.0",
