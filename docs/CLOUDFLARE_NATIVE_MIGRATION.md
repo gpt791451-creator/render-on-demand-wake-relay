@@ -178,3 +178,41 @@ Correction on `cloudflare-native-migration` only:
 - No production deployment, main-branch change, secret access, Render change, or cron-job mutation was performed.
 
 The next evidence gate is a successful Cloudflare Preview build for the latest migration-branch commit, followed by non-production Preview health/OAuth/MCP checks. A successful Preview build alone is not production cutover acceptance.
+
+
+## OAuth security hardening — 2026-11-30 (migration branch only)
+
+The Worker implementation is being hardened before any Production cutover:
+
+- Authorization codes are signed, short-lived, and their `jti` hashes are atomically consumed once in a SQLite-backed Durable Object. A replay or concurrent second redemption is rejected.
+- Refresh tokens are tracked by hashed `jti` and token family. Every refresh rotates the token. Reuse of a consumed refresh token revokes the family, and every authenticated MCP tool call checks that its access-token family remains active.
+- The authorization-page password (`OAUTH_PASSWORD`) and JWT signing key (`JWT_SIGNING_KEY`) are separate secrets. The migration branch no longer reads the legacy shared `RELAY_ACCESS_TOKEN`.
+- CORS no longer reflects arbitrary Origin values. Exact ChatGPT origins are allowlisted; same-origin requests remain valid; unknown origins are rejected.
+- OAuth state is accessed through the Worker-local `ctx.exports.OAuthState` RPC surface. The SQLite Durable Object class is declared in Wrangler migrations. Cloudflare Preview automatically provisions a separate Durable Object namespace/storage per Preview; no shared Production namespace is referenced by Preview.
+- Free-plan quota exhaustion fails closed. No paid upgrade, billing change, Production secret change, Production deployment, or merge is part of this branch change.
+
+### Validation added
+
+The isolated Node suite now covers:
+- one-time authorization-code consumption;
+- concurrent authorization-code redemption with exactly one winner;
+- refresh rotation and refresh-token reuse revocation;
+- invalidation of access tokens after family revocation;
+- unavailable Durable Object state returning a fail-closed error;
+- separate secret requirements;
+- exact CORS allowlist and unknown-origin rejection;
+- retained fixed-host, GET-only cron API proxy behavior.
+
+The live Preview smoke suite checks the new version, Durable Object feature marker, and CORS policy. A successful isolated test or Preview build is not the authenticated ChatGPT E2E acceptance gate.
+
+### Preview isolation and Free limits
+
+The selected state primitive is a SQLite-backed Durable Object rather than KV because the authorization-code consume and refresh-token rotate/revoke operations require strongly consistent transactional state. Cloudflare documents SQLite Durable Objects as available on Workers Free and automatically isolated per Preview when the class is declared in the same Worker and accessed through `ctx.exports`.
+
+References:
+- https://developers.cloudflare.com/durable-objects/platform/pricing/
+- https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/
+- https://developers.cloudflare.com/workers/previews/resources/
+- https://developers.cloudflare.com/workers/previews/configuration/
+
+Production remains on `main` and its existing deployment until the Preview, OAuth, live cron inventory, connector, rollback, and separately authorized cutover gates pass.
