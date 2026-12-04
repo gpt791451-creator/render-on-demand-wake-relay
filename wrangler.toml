@@ -2,6 +2,14 @@ name = "render-on-demand-wake-relay"
 main = "src/index.js"
 compatibility_date = "2026-11-25"
 workers_dev = true
+[previews.vars]
+OAUTH_STATE_PROBE = "true"
 
-[vars]
-RENDER_HEALTH_URL = "https://render-cron-mcp-poc.onrender.com/health"
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["OAuthState"]
+
+[[vpc_services]]
+binding = "TERMUX_STATUS"
+service_id = "01a23efd-9ad5-7aa1-86e9-6124b2972028"
+remote = true
