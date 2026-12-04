@@ -34,7 +34,7 @@ Do not use a fake or placeholder service ID in active `wrangler.toml`. Add the r
 
 ## Worker behavior
 - If binding or secret is absent, health returns `termuxBackend: not_configured`, tool list remains the four cron tools, and no VPC request is attempted.
-- If both are present and the internal token is distinct from OAuth secrets, health reports `ready` and `server_status` appears in tools/list.
+- If both are present and the internal token is distinct from OAuth secrets, health reports `ready` and `server_status` appears in `tools/list`.
 - Every `server_status` call still requires OAuth.
 - Worker forwards only the empty-argument `server_status` call, validates the adapter response ID and exact JSON schema, checks a strict timestamp pattern, and returns only `{status, service, timestamp}`.
 - HTTP errors, malformed JSON, extra result fields, wrong IDs, tool errors and invalid timestamps fail closed with generic error messages. No upstream response body or token is exposed.
@@ -59,3 +59,28 @@ Do not use a fake or placeholder service ID in active `wrangler.toml`. Add the r
 
 ## Existing ChatGPT app connection
 A private `Cloudflare Cron Inspector` app already exists and its `.mcp.json` points to this Preview Worker's `/mcp` endpoint using Streamable HTTP, OAuth DCR and `offline_access`. Reuse that existing app connection; do not create a second custom MCP connection or change its endpoint. Once the VPC binding and internal token are configured, the Worker will expose `server_status` in `tools/list`. ChatGPT keeps a reviewed/frozen tool snapshot, so refresh the existing app's tool list and review the new action before use. OpenAI's current help documentation says custom MCP connection setup is web-only and plan availability varies; test the existing app on the supported web surface first, then verify whether the existing app can also be invoked from mobile.
+
+
+## Execution update — 2026-12-04
+
+The following Preview-only resources have now been created:
+- Cloudflare Tunnel: `termux-workers-vpc-preview`
+- Tunnel ID: `f90b2a7d-ed1b-4bc1-8e51-0665d7eb742d`
+- VPC Service: `termux-status-preview`
+- VPC Service ID: `01a23efd-9ad5-7aa1-86e9-6124b2972028`
+- VPC Service target: HTTP to `127.0.0.1:8765` through the dedicated tunnel.
+- Preview branch binding was added to `wrangler.toml` in commit `80227de191033468f75b79dd993b0ae9df8fa52e`; PR #1 remains open and unmerged.
+
+Validation:
+- GitHub Actions run #103 (`47255908899`) completed successfully. The isolated Worker suite and the existing live Preview smoke-test job passed.
+- The Cloudflare PR bot has not yet posted a new Preview deployment record for commit `80227de`; its latest visible deployment comment still references commit `3e3b81c`. Do not claim the new binding has been deployed to Preview until that record or a direct deployment check confirms it.
+- The cloudflared binary is downloaded and checksum-verified, but the separate PRoot wrapper has not been made executable because the shell's one-time approval gate requires direct confirmation.
+- No cloudflared tunnel process or adapter listener is running. No Preview secrets have been created. Consequently `server_status` is not yet available through ChatGPT.
+- Existing Termux MCP, Host Bridge and tunnel-client remain untouched. Shell has been returned to SAFE. No Production merge/deploy or secret changes occurred.
+
+Next execution gates:
+1. Complete the one-time approved wrapper permission change and start the dedicated tunnel; verify QUIC connectivity and process supervision.
+2. Start the isolated stateless adapter on loopback port 8765 with the attested backend hash and only `server_status`.
+3. Configure three distinct Preview-only values (`OAUTH_PASSWORD`, `JWT_SIGNING_KEY`, `TERMUX_ADAPTER_TOKEN`) through the protected Wrangler Preview secret workflow. Never read or disclose Production secrets.
+4. Verify a successful Cloudflare Preview deployment containing the real VPC binding, then test authenticated `server_status` end-to-end.
+5. Refresh the existing ChatGPT app tool snapshot and test on web. Production remains separately gated.
