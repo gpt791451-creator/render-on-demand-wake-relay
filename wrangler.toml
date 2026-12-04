@@ -8,3 +8,8 @@ OAUTH_STATE_PROBE = "true"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["OAuthState"]
+
+[[vpc_services]]
+binding = "TERMUX_STATUS"
+service_id = "01a23efd-9ad5-7aa1-86e9-6124b2972028"
+remote = true
